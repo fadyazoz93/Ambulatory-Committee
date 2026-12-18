@@ -1,0 +1,1185 @@
+import { createClient, type Client, type InStatement } from '@libsql/client/web';
+import type {
+  CenterStats,
+  Committee,
+  CommitteeSettings,
+  MedicalCenter,
+  MinuteSummary,
+  MonthlyMinute,
+} from '../src/types/minutes.js';
+
+const DEFAULT_CENTER_ID = 'center_main';
+
+/**
+ * Schema version stored in SQLite's header (`PRAGMA user_version`, 0 row reads).
+ * Bumping this version runs idempotent table/column/index/trigger migrations + ANALYZE once.
+ */
+const SCHEMA_VERSION = 2;
+
+let cachedClient: Client | null = null;
+let cachedClientKey = '';
+let schemaReadyPromise: Promise<void> | null = null;
+
+function getTursoEnv(): { url: string; authToken?: string } | null {
+  const url = process.env.TURSO_DATABASE_URL?.trim() ?? '';
+  const authToken = process.env.TURSO_AUTH_TOKEN?.trim() || undefined;
+  if (!url) return null;
+  if (
+    !url.startsWith('libsql://') &&
+    !url.startsWith('https://') &&
+    !url.startsWith('http://') &&
+    !url.startsWith('wss://') &&
+    !url.startsWith('ws://')
+  ) {
+    return null;
+  }
+  return { url, authToken };
+}
+
+export function isTursoConfigured(): boolean {
+  return getTursoEnv() !== null;
+}
+
+export function getTursoClient(): Client {
+  const env = getTursoEnv();
+  if (!env) {
+    throw new Error('TURSO_NOT_CONFIGURED');
+  }
+
+  const key = `${env.url}::${env.authToken ? 'auth' : 'noauth'}`;
+  if (cachedClient && cachedClientKey === key) {
+    return cachedClient;
+  }
+
+  cachedClient = createClient({
+    url: env.url,
+    authToken: env.authToken,
+  });
+  cachedClientKey = key;
+  schemaReadyPromise = null;
+  return cachedClient;
+}
+
+const BASE_SCHEMA_STATEMENTS: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS centers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    organization TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    meeting_weekday INTEGER,
+    meeting_week_ordinal TEXT NOT NULL DEFAULT 'first',
+    committees_count INTEGER NOT NULL DEFAULT 0,
+    minutes_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS committees (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL DEFAULT 'center_main',
+    name TEXT NOT NULL,
+    organization TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    settings_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (center_id) REFERENCES centers(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS monthly_minutes (
+    id TEXT PRIMARY KEY,
+    center_id TEXT NOT NULL DEFAULT 'center_main',
+    committee_id TEXT NOT NULL,
+    month_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    meeting_number TEXT NOT NULL DEFAULT '',
+    meeting_date TEXT NOT NULL DEFAULT '',
+    topics_count INTEGER NOT NULL DEFAULT 0,
+    members_count INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (committee_id) REFERENCES committees(id) ON DELETE CASCADE
+  )`,
+];
+
+/**
+ * Tuned covering and composite indexes designed specifically to minimize Turso row reads:
+ * - Drops redundant/non-covering legacy indexes so SQLite avoids double-lookups and write bloat.
+ * - Covering index on `centers` serves the entire login directory + counters in 1 index read/center.
+ * - Covering index on `committees` serves all center committees in 1 index read/committee (0 table lookups).
+ * - Unique composite index on `monthly_minutes (committee_id, month_key DESC)` serves LIMIT 2 windows & upserts.
+ * - Covering index `idx_minutes_committee_summary` serves sidebar/archive summaries without touching `payload_json`.
+ * - Composite index `idx_minutes_center_month` serves center-scoped archives & cascade deletes with 0 JOINs and 0 temp sorts.
+ */
+const INDEX_MIGRATION_STATEMENTS: InStatement[] = [
+  `DROP INDEX IF EXISTS idx_centers_created_at`,
+  `DROP INDEX IF EXISTS idx_committees_created_at`,
+  `DROP INDEX IF EXISTS idx_committees_center_id`,
+  `DROP INDEX IF EXISTS idx_minutes_month_key_desc`,
+  `CREATE INDEX IF NOT EXISTS idx_centers_list_covering
+    ON centers (
+      created_at ASC,
+      id,
+      name,
+      organization,
+      description,
+      meeting_weekday,
+      meeting_week_ordinal,
+      committees_count,
+      minutes_count
+    )`,
+  `CREATE INDEX IF NOT EXISTS idx_committees_center_covering
+    ON committees (
+      center_id,
+      created_at ASC,
+      id,
+      name,
+      organization,
+      description,
+      settings_json
+    )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_minutes_committee_month
+    ON monthly_minutes (committee_id, month_key DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_minutes_committee_summary
+    ON monthly_minutes (
+      committee_id,
+      month_key DESC,
+      id,
+      meeting_number,
+      meeting_date,
+      topics_count,
+      members_count,
+      updated_at
+    )`,
+  `CREATE INDEX IF NOT EXISTS idx_minutes_center_month
+    ON monthly_minutes (center_id, month_key DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_minutes_month_key_desc
+    ON monthly_minutes (month_key DESC)`,
+];
+
+/**
+ * O(1) counter-maintenance triggers on `centers` so login/bootstrap never scans
+ * `committees` or `monthly_minutes` to compute `COUNT(*)`.
+ */
+const TRIGGER_MIGRATION_STATEMENTS: InStatement[] = [
+  `DROP TRIGGER IF EXISTS trg_committees_after_insert`,
+  `DROP TRIGGER IF EXISTS trg_committees_after_delete`,
+  `DROP TRIGGER IF EXISTS trg_committees_after_update_center`,
+  `DROP TRIGGER IF EXISTS trg_minutes_after_insert`,
+  `DROP TRIGGER IF EXISTS trg_minutes_after_delete`,
+  `DROP TRIGGER IF EXISTS trg_minutes_after_update_center`,
+  `CREATE TRIGGER trg_committees_after_insert
+    AFTER INSERT ON committees
+    BEGIN
+      UPDATE centers
+      SET committees_count = committees_count + 1
+      WHERE id = NEW.center_id;
+    END`,
+  `CREATE TRIGGER trg_committees_after_delete
+    AFTER DELETE ON committees
+    BEGIN
+      UPDATE centers
+      SET committees_count = MAX(0, committees_count - 1)
+      WHERE id = OLD.center_id;
+    END`,
+  `CREATE TRIGGER trg_committees_after_update_center
+    AFTER UPDATE OF center_id ON committees
+    WHEN OLD.center_id != NEW.center_id
+    BEGIN
+      UPDATE centers
+      SET committees_count = MAX(0, committees_count - 1)
+      WHERE id = OLD.center_id;
+      UPDATE centers
+      SET committees_count = committees_count + 1
+      WHERE id = NEW.center_id;
+      UPDATE monthly_minutes
+      SET center_id = NEW.center_id
+      WHERE committee_id = NEW.id;
+    END`,
+  `CREATE TRIGGER trg_minutes_after_insert
+    AFTER INSERT ON monthly_minutes
+    BEGIN
+      UPDATE centers
+      SET minutes_count = minutes_count + 1
+      WHERE id = NEW.center_id;
+    END`,
+  `CREATE TRIGGER trg_minutes_after_delete
+    AFTER DELETE ON monthly_minutes
+    BEGIN
+      UPDATE centers
+      SET minutes_count = MAX(0, minutes_count - 1)
+      WHERE id = OLD.center_id;
+    END`,
+  `CREATE TRIGGER trg_minutes_after_update_center
+    AFTER UPDATE OF center_id ON monthly_minutes
+    WHEN OLD.center_id != NEW.center_id
+    BEGIN
+      UPDATE centers
+      SET minutes_count = MAX(0, minutes_count - 1)
+      WHERE id = OLD.center_id;
+      UPDATE centers
+      SET minutes_count = minutes_count + 1
+      WHERE id = NEW.center_id;
+    END`,
+];
+
+const RECONCILE_CENTER_COUNTERS_SQL = `UPDATE centers
+  SET
+    committees_count = (SELECT COUNT(*) FROM committees c WHERE c.center_id = centers.id),
+    minutes_count = (SELECT COUNT(*) FROM monthly_minutes m WHERE m.center_id = centers.id)`;
+
+function hasColumn(
+  tableInfoRows: ReadonlyArray<unknown>,
+  columnName: string,
+): boolean {
+  return tableInfoRows.some(
+    (row) => String((row as Record<string, unknown>).name) === columnName,
+  );
+}
+
+export async function ensureTursoSchema(): Promise<void> {
+  if (schemaReadyPromise) {
+    return schemaReadyPromise;
+  }
+
+  const client = getTursoClient();
+  schemaReadyPromise = (async () => {
+    try {
+      // Fast-path: PRAGMA user_version reads 4 bytes from the DB header (0 row reads)
+      // so serverless cold starts skip all DDL / sqlite_schema scans once migrated.
+      const versionRes = await client.execute(`PRAGMA user_version`);
+      const firstRow = versionRes.rows[0] as unknown as Record<string, unknown> | undefined;
+      const rawVersion = firstRow
+        ? (firstRow.user_version ?? Object.values(firstRow)[0] ?? 0)
+        : 0;
+      const currentVersion = Number(rawVersion) || 0;
+      if (currentVersion >= SCHEMA_VERSION) {
+        return;
+      }
+
+      await client.batch(BASE_SCHEMA_STATEMENTS, 'write');
+
+      // Safe column migrations for existing databases
+      const [centerTableInfo, commTableInfo, minTableInfo] = await client.batch(
+        [
+          `PRAGMA table_info(centers)`,
+          `PRAGMA table_info(committees)`,
+          `PRAGMA table_info(monthly_minutes)`,
+        ],
+        'read',
+      );
+
+      const alterStatements: InStatement[] = [];
+      if (!hasColumn(centerTableInfo.rows, 'meeting_weekday')) {
+        alterStatements.push(`ALTER TABLE centers ADD COLUMN meeting_weekday INTEGER`);
+      }
+      if (!hasColumn(centerTableInfo.rows, 'meeting_week_ordinal')) {
+        alterStatements.push(
+          `ALTER TABLE centers ADD COLUMN meeting_week_ordinal TEXT NOT NULL DEFAULT 'first'`,
+        );
+      }
+      if (!hasColumn(centerTableInfo.rows, 'committees_count')) {
+        alterStatements.push(
+          `ALTER TABLE centers ADD COLUMN committees_count INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
+      if (!hasColumn(centerTableInfo.rows, 'minutes_count')) {
+        alterStatements.push(
+          `ALTER TABLE centers ADD COLUMN minutes_count INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
+      if (!hasColumn(commTableInfo.rows, 'center_id')) {
+        alterStatements.push(
+          `ALTER TABLE committees ADD COLUMN center_id TEXT NOT NULL DEFAULT 'center_main'`,
+        );
+      }
+      if (!hasColumn(minTableInfo.rows, 'center_id')) {
+        alterStatements.push(
+          `ALTER TABLE monthly_minutes ADD COLUMN center_id TEXT NOT NULL DEFAULT 'center_main'`,
+        );
+      }
+
+      if (alterStatements.length > 0) {
+        await client.batch(alterStatements, 'write');
+      }
+
+      // If legacy committees exist without any center rows, register default center automatically
+      const [existingCenter, existingCommittee] = await client.batch(
+        [
+          `SELECT id FROM centers LIMIT 1`,
+          `SELECT id FROM committees LIMIT 1`,
+        ],
+        'read',
+      );
+      if (existingCenter.rows.length === 0 && existingCommittee.rows.length > 0) {
+        const now = new Date().toISOString();
+        await client.batch(
+          [
+            {
+              sql: `INSERT OR IGNORE INTO centers (
+                      id, name, organization, description, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)`,
+              args: [
+                DEFAULT_CENTER_ID,
+                'المركز الطبي الرئيسي',
+                'الهيئة العامة للمراكز الطبية والمستشفيات',
+                'المركز الطبي الرئيسي للجان والاجتماعات الشهرية.',
+                now,
+                now,
+              ],
+            },
+            {
+              sql: `UPDATE committees SET center_id = ? WHERE center_id IS NULL OR center_id = ''`,
+              args: [DEFAULT_CENTER_ID],
+            },
+          ],
+          'write',
+        );
+      }
+
+      // Backfill monthly_minutes.center_id from committees, apply tuned covering indexes,
+      // reconcile exact center counters, install O(1) counter triggers, and run ANALYZE.
+      await client.batch(
+        [
+          ...INDEX_MIGRATION_STATEMENTS,
+          {
+            sql: `UPDATE monthly_minutes
+                  SET center_id = COALESCE(
+                    (SELECT c.center_id FROM committees c WHERE c.id = monthly_minutes.committee_id),
+                    ?
+                  )
+                  WHERE center_id IS NULL
+                     OR center_id = ''
+                     OR center_id != COALESCE(
+                       (SELECT c.center_id FROM committees c WHERE c.id = monthly_minutes.committee_id),
+                       ?
+                     )`,
+            args: [DEFAULT_CENTER_ID, DEFAULT_CENTER_ID],
+          },
+          RECONCILE_CENTER_COUNTERS_SQL,
+          ...TRIGGER_MIGRATION_STATEMENTS,
+          `ANALYZE`,
+          `PRAGMA user_version = ${SCHEMA_VERSION}`,
+        ],
+        'write',
+      );
+    } catch (err) {
+      schemaReadyPromise = null;
+      throw err;
+    }
+  })();
+
+  return schemaReadyPromise;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapCenterRow(row: Record<string, unknown>): MedicalCenter {
+  const rawWeekday = row.meeting_weekday;
+  const parsedWeekday =
+    rawWeekday === null || rawWeekday === undefined || rawWeekday === ''
+      ? null
+      : Number(rawWeekday);
+  const validWeekday =
+    parsedWeekday !== null &&
+    Number.isInteger(parsedWeekday) &&
+    parsedWeekday >= 0 &&
+    parsedWeekday <= 6
+      ? parsedWeekday
+      : null;
+  const rawOrdinal = String(row.meeting_week_ordinal ?? 'first');
+  const validOrdinal =
+    rawOrdinal === 'first' ||
+    rawOrdinal === 'second' ||
+    rawOrdinal === 'third' ||
+    rawOrdinal === 'fourth' ||
+    rawOrdinal === 'last'
+      ? rawOrdinal
+      : 'first';
+
+  return {
+    id: String(row.id),
+    name: String(row.name ?? ''),
+    organization: String(row.organization ?? ''),
+    description: String(row.description ?? ''),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    meetingWeekday: validWeekday,
+    meetingWeekOrdinal: validOrdinal,
+  };
+}
+
+function mapCommitteeRow(row: Record<string, unknown>): Committee {
+  const settings = safeJsonParse<CommitteeSettings | undefined>(
+    row.settings_json,
+    undefined,
+  );
+  return {
+    id: String(row.id),
+    centerId: String(row.center_id || DEFAULT_CENTER_ID),
+    name: String(row.name ?? ''),
+    organization: String(row.organization ?? ''),
+    description: String(row.description ?? ''),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    ...(settings ? { settings } : {}),
+  };
+}
+
+function mapMinuteRow(row: Record<string, unknown>): MonthlyMinute | null {
+  const payload = safeJsonParse<Partial<MonthlyMinute> | null>(row.payload_json, null);
+  if (!payload || !payload.invitation) return null;
+
+  return {
+    id: String(row.id),
+    committeeId: String(row.committee_id),
+    monthKey: String(row.month_key),
+    status: row.status === 'approved' ? 'approved' : 'draft',
+    invitation: payload.invitation,
+    members: Array.isArray(payload.members) ? payload.members : [],
+    accomplishedTopics: Array.isArray(payload.accomplishedTopics)
+      ? payload.accomplishedTopics
+      : [],
+    notAccomplishedTopics: Array.isArray(payload.notAccomplishedTopics)
+      ? payload.notAccomplishedTopics
+      : [],
+    currentTopics: Array.isArray(payload.currentTopics) ? payload.currentTopics : [],
+    monthlyRecommendations: Array.isArray(payload.monthlyRecommendations)
+      ? payload.monthlyRecommendations
+      : [],
+    skippedPreviousTopicIds: Array.isArray(payload.skippedPreviousTopicIds)
+      ? payload.skippedPreviousTopicIds
+      : [],
+    updatedAt: String(row.updated_at ?? payload.updatedAt ?? new Date().toISOString()),
+  };
+}
+
+function mapSummaryRow(row: Record<string, unknown>): MinuteSummary {
+  return {
+    id: String(row.id),
+    committeeId: String(row.committee_id),
+    monthKey: String(row.month_key),
+    meetingNumber: String(row.meeting_number ?? ''),
+    meetingDate: String(row.meeting_date ?? ''),
+    topicsCount: Number(row.topics_count ?? 0),
+    membersCount: Number(row.members_count ?? 0),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
+
+function buildCenterUpsertStatement(center: MedicalCenter): InStatement {
+  const now = new Date().toISOString();
+  const weekday =
+    typeof center.meetingWeekday === 'number' &&
+    Number.isInteger(center.meetingWeekday) &&
+    center.meetingWeekday >= 0 &&
+    center.meetingWeekday <= 6
+      ? center.meetingWeekday
+      : null;
+  const ordinal = center.meetingWeekOrdinal ?? 'first';
+
+  return {
+    sql: `INSERT INTO centers (
+      id, name, organization, description, meeting_weekday, meeting_week_ordinal, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      organization = excluded.organization,
+      description = excluded.description,
+      meeting_weekday = excluded.meeting_weekday,
+      meeting_week_ordinal = excluded.meeting_week_ordinal,
+      updated_at = excluded.updated_at`,
+    args: [
+      center.id,
+      center.name,
+      center.organization ?? '',
+      center.description ?? '',
+      weekday,
+      ordinal,
+      center.createdAt || now,
+      now,
+    ],
+  };
+}
+
+function buildMinuteUpsertStatement(
+  minute: MonthlyMinute,
+  knownCenterId?: string,
+): InStatement {
+  const topicsCount =
+    minute.accomplishedTopics.length +
+    minute.notAccomplishedTopics.length +
+    minute.currentTopics.length;
+  const membersCount = minute.members.length;
+  const payloadJson = JSON.stringify({
+    invitation: minute.invitation,
+    members: minute.members,
+    accomplishedTopics: minute.accomplishedTopics,
+    notAccomplishedTopics: minute.notAccomplishedTopics,
+    currentTopics: minute.currentTopics,
+    monthlyRecommendations: minute.monthlyRecommendations ?? [],
+    skippedPreviousTopicIds: minute.skippedPreviousTopicIds ?? [],
+  });
+  const updatedAt = minute.updatedAt || new Date().toISOString();
+  const status = minute.status === 'approved' ? 'approved' : 'draft';
+
+  if (knownCenterId) {
+    return {
+      sql: `INSERT INTO monthly_minutes (
+        id, center_id, committee_id, month_key, status, meeting_number, meeting_date,
+        topics_count, members_count, payload_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(committee_id, month_key) DO UPDATE SET
+        id = excluded.id,
+        status = excluded.status,
+        meeting_number = excluded.meeting_number,
+        meeting_date = excluded.meeting_date,
+        topics_count = excluded.topics_count,
+        members_count = excluded.members_count,
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at`,
+      args: [
+        minute.id,
+        knownCenterId,
+        minute.committeeId,
+        minute.monthKey,
+        status,
+        minute.invitation.meetingNumber ?? '',
+        minute.invitation.date ?? '',
+        topicsCount,
+        membersCount,
+        payloadJson,
+        updatedAt,
+      ],
+    };
+  }
+
+  // Derive center_id authoritatively from committees PK so clients cannot spoof center ownership
+  return {
+    sql: `INSERT INTO monthly_minutes (
+      id, center_id, committee_id, month_key, status, meeting_number, meeting_date,
+      topics_count, members_count, payload_json, updated_at
+    ) VALUES (
+      ?,
+      COALESCE((SELECT center_id FROM committees WHERE id = ?), ?),
+      ?, ?, ?, ?, ?, ?, ?, ?, ?
+    )
+    ON CONFLICT(committee_id, month_key) DO UPDATE SET
+      id = excluded.id,
+      status = excluded.status,
+      meeting_number = excluded.meeting_number,
+      meeting_date = excluded.meeting_date,
+      topics_count = excluded.topics_count,
+      members_count = excluded.members_count,
+      payload_json = excluded.payload_json,
+      updated_at = excluded.updated_at`,
+    args: [
+      minute.id,
+      minute.committeeId,
+      DEFAULT_CENTER_ID,
+      minute.committeeId,
+      minute.monthKey,
+      status,
+      minute.invitation.meetingNumber ?? '',
+      minute.invitation.date ?? '',
+      topicsCount,
+      membersCount,
+      payloadJson,
+      updatedAt,
+    ],
+  };
+}
+
+function buildCommitteeUpsertStatement(committee: Committee): InStatement {
+  const now = new Date().toISOString();
+  return {
+    sql: `INSERT INTO committees (
+      id, center_id, name, organization, description, settings_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      center_id = excluded.center_id,
+      name = excluded.name,
+      organization = excluded.organization,
+      description = excluded.description,
+      settings_json = excluded.settings_json,
+      updated_at = excluded.updated_at`,
+    args: [
+      committee.id,
+      committee.centerId || DEFAULT_CENTER_ID,
+      committee.name,
+      committee.organization ?? '',
+      committee.description ?? '',
+      committee.settings ? JSON.stringify(committee.settings) : null,
+      committee.createdAt || now,
+      now,
+    ],
+  };
+}
+
+/**
+ * Single covering-index query over `centers` (`idx_centers_list_covering`).
+ * Reads ONLY 1 index entry per center (0 table lookups, 0 committees/minutes scans).
+ */
+export async function fetchCentersWithStats(): Promise<{
+  centers: MedicalCenter[];
+  centerStats: CenterStats[];
+}> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  const centersRes = await client.execute(
+    `SELECT id, name, organization, description, meeting_weekday, meeting_week_ordinal,
+            committees_count, minutes_count, created_at
+     FROM centers
+     ORDER BY created_at ASC, id ASC`,
+  );
+
+  const centers: MedicalCenter[] = [];
+  const centerStats: CenterStats[] = [];
+
+  for (const r of centersRes.rows) {
+    const row = r as unknown as Record<string, unknown>;
+    const center = mapCenterRow(row);
+    centers.push(center);
+    centerStats.push({
+      centerId: center.id,
+      committeesCount: Number(row.committees_count ?? 0),
+      minutesCount: Number(row.minutes_count ?? 0),
+    });
+  }
+
+  return { centers, centerStats };
+}
+
+/**
+ * Low-read bootstrap scoped to a medical center:
+ * - When `requestedCenterId` is omitted, reads ONLY `centers` via `idx_centers_list_covering`.
+ * - When `requestedCenterId` is provided with `includeCenters = false`, skips re-scanning all centers
+ *   and does a single-row PK lookup on `centers` + covering-index read on that center's `committees`
+ *   + covering-index summaries + `LIMIT 2` full minutes for the active committee.
+ */
+export async function fetchBootstrapData(
+  requestedCenterId?: string,
+  requestedCommitteeId?: string,
+  requestedMonthKey?: string,
+  includeCenters = true,
+): Promise<{
+  centers?: MedicalCenter[];
+  centerStats?: CenterStats[];
+  committees: Committee[];
+  minutes: MonthlyMinute[];
+  summaries: MinuteSummary[];
+  totalMinutesCount: number;
+  activeCenterId: string | null;
+  activeCommitteeId: string | null;
+}> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  let centers: MedicalCenter[] | undefined;
+  let centerStats: CenterStats[] | undefined;
+  let targetCenterId: string | null = null;
+  let totalMinutesCount = 0;
+
+  if (!requestedCenterId) {
+    const directory = await fetchCentersWithStats();
+    return {
+      centers: directory.centers,
+      centerStats: directory.centerStats,
+      committees: [],
+      minutes: [],
+      summaries: [],
+      totalMinutesCount: 0,
+      activeCenterId: null,
+      activeCommitteeId: null,
+    };
+  }
+
+  let committees: Committee[] = [];
+
+  if (includeCenters) {
+    const [directoryRes, committeesRes] = await client.batch(
+      [
+        `SELECT id, name, organization, description, meeting_weekday, meeting_week_ordinal,
+                committees_count, minutes_count, created_at
+         FROM centers
+         ORDER BY created_at ASC, id ASC`,
+        {
+          sql: `SELECT id, center_id, name, organization, description, settings_json, created_at
+                FROM committees
+                WHERE center_id = ?
+                ORDER BY created_at ASC, id ASC`,
+          args: [requestedCenterId],
+        },
+      ],
+      'read',
+    );
+
+    centers = [];
+    centerStats = [];
+    for (const r of directoryRes.rows) {
+      const row = r as unknown as Record<string, unknown>;
+      const c = mapCenterRow(row);
+      const minsCount = Number(row.minutes_count ?? 0);
+      centers.push(c);
+      centerStats.push({
+        centerId: c.id,
+        committeesCount: Number(row.committees_count ?? 0),
+        minutesCount: minsCount,
+      });
+      if (c.id === requestedCenterId) {
+        targetCenterId = c.id;
+        totalMinutesCount = minsCount;
+      }
+    }
+
+    if (!targetCenterId) {
+      return {
+        centers,
+        centerStats,
+        committees: [],
+        minutes: [],
+        summaries: [],
+        totalMinutesCount: 0,
+        activeCenterId: null,
+        activeCommitteeId: null,
+      };
+    }
+
+    committees = committeesRes.rows.map((r) =>
+      mapCommitteeRow(r as unknown as Record<string, unknown>),
+    );
+  } else {
+    // Fast login path: client already holds centers list -> 1-row PK lookup + covering committees scan
+    const [centerRowRes, committeesRes] = await client.batch(
+      [
+        {
+          sql: `SELECT id, committees_count, minutes_count
+                FROM centers
+                WHERE id = ?`,
+          args: [requestedCenterId],
+        },
+        {
+          sql: `SELECT id, center_id, name, organization, description, settings_json, created_at
+                FROM committees
+                WHERE center_id = ?
+                ORDER BY created_at ASC, id ASC`,
+          args: [requestedCenterId],
+        },
+      ],
+      'read',
+    );
+
+    const centerRow = centerRowRes.rows[0] as unknown as Record<string, unknown> | undefined;
+    if (!centerRow) {
+      return {
+        committees: [],
+        minutes: [],
+        summaries: [],
+        totalMinutesCount: 0,
+        activeCenterId: null,
+        activeCommitteeId: null,
+      };
+    }
+
+    targetCenterId = String(centerRow.id);
+    totalMinutesCount = Number(centerRow.minutes_count ?? 0);
+    centerStats = [
+      {
+        centerId: targetCenterId,
+        committeesCount: Number(centerRow.committees_count ?? 0),
+        minutesCount: totalMinutesCount,
+      },
+    ];
+    committees = committeesRes.rows.map((r) =>
+      mapCommitteeRow(r as unknown as Record<string, unknown>),
+    );
+  }
+
+  if (committees.length === 0) {
+    return {
+      ...(centers ? { centers } : {}),
+      ...(centerStats ? { centerStats } : {}),
+      committees: [],
+      minutes: [],
+      summaries: [],
+      totalMinutesCount,
+      activeCenterId: targetCenterId,
+      activeCommitteeId: null,
+    };
+  }
+
+  const targetCommittee =
+    (requestedCommitteeId
+      ? committees.find((c) => c.id === requestedCommitteeId)
+      : undefined) ?? committees[0];
+
+  const batchQueries: InStatement[] = [
+    // Uses COVERING INDEX idx_minutes_committee_summary (0 table lookups, 0 temp sort)
+    {
+      sql: `SELECT id, committee_id, month_key, meeting_number, meeting_date,
+                   topics_count, members_count, updated_at
+            FROM monthly_minutes
+            WHERE committee_id = ?
+            ORDER BY month_key DESC`,
+      args: [targetCommittee.id],
+    },
+    // Uses UNIQUE INDEX idx_minutes_committee_month (reads at most 2 rows)
+    requestedMonthKey
+      ? {
+          sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+                FROM monthly_minutes
+                WHERE committee_id = ? AND month_key <= ?
+                ORDER BY month_key DESC
+                LIMIT 2`,
+          args: [targetCommittee.id, requestedMonthKey],
+        }
+      : {
+          sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+                FROM monthly_minutes
+                WHERE committee_id = ?
+                ORDER BY month_key DESC
+                LIMIT 2`,
+          args: [targetCommittee.id],
+        },
+  ];
+
+  const [summariesRes, activeMinutesRes] = await client.batch(batchQueries, 'read');
+
+  const summaries = summariesRes.rows.map((r) =>
+    mapSummaryRow(r as unknown as Record<string, unknown>),
+  );
+  const minutes = activeMinutesRes.rows
+    .map((r) => mapMinuteRow(r as unknown as Record<string, unknown>))
+    .filter((m): m is MonthlyMinute => m !== null);
+
+  return {
+    ...(centers ? { centers } : {}),
+    ...(centerStats ? { centerStats } : {}),
+    committees,
+    minutes,
+    summaries,
+    totalMinutesCount: Math.max(totalMinutesCount, summaries.length),
+    activeCenterId: targetCenterId,
+    activeCommitteeId: targetCommittee.id,
+  };
+}
+
+export async function fetchMinutesWindow(
+  committeeId: string,
+  monthKey?: string,
+  includeSummaries = false,
+): Promise<{
+  minutes: MonthlyMinute[];
+  summaries?: MinuteSummary[];
+}> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  const windowQuery: InStatement = monthKey
+    ? {
+        sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+              FROM monthly_minutes
+              WHERE committee_id = ? AND month_key <= ?
+              ORDER BY month_key DESC
+              LIMIT 2`,
+        args: [committeeId, monthKey],
+      }
+    : {
+        sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+              FROM monthly_minutes
+              WHERE committee_id = ?
+              ORDER BY month_key DESC
+              LIMIT 2`,
+        args: [committeeId],
+      };
+
+  if (!includeSummaries) {
+    const res = await client.execute(windowQuery);
+    const minutes = res.rows
+      .map((r) => mapMinuteRow(r as unknown as Record<string, unknown>))
+      .filter((m): m is MonthlyMinute => m !== null);
+    return { minutes };
+  }
+
+  const [windowRes, summariesRes] = await client.batch(
+    [
+      windowQuery,
+      {
+        sql: `SELECT id, committee_id, month_key, meeting_number, meeting_date,
+                     topics_count, members_count, updated_at
+              FROM monthly_minutes
+              WHERE committee_id = ?
+              ORDER BY month_key DESC`,
+        args: [committeeId],
+      },
+    ],
+    'read',
+  );
+
+  return {
+    minutes: windowRes.rows
+      .map((r) => mapMinuteRow(r as unknown as Record<string, unknown>))
+      .filter((m): m is MonthlyMinute => m !== null),
+    summaries: summariesRes.rows.map((r) =>
+      mapSummaryRow(r as unknown as Record<string, unknown>),
+    ),
+  };
+}
+
+/**
+ * Index-driven Archive fetch with ZERO JOINs and ZERO temporary B-tree sorts:
+ * - `(committee_id, month_key DESC)` via `idx_minutes_committee_month`
+ * - `(center_id, month_key DESC)` via `idx_minutes_center_month`
+ * - `(month_key DESC)` via `idx_minutes_month_key_desc`
+ */
+export async function fetchArchiveMinutes(filters?: {
+  centerId?: string;
+  committeeId?: string;
+  year?: string;
+}): Promise<{ committees?: Committee[]; minutes: MonthlyMinute[] }> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  const centerId = filters?.centerId?.trim();
+  const committeeId = filters?.committeeId?.trim();
+  const year = filters?.year?.trim();
+
+  let statement: InStatement;
+  if (centerId && committeeId && year) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE committee_id = ? AND +center_id = ? AND month_key >= ? AND month_key <= ?
+            ORDER BY month_key DESC`,
+      args: [committeeId, centerId, `${year}-01`, `${year}-12`],
+    };
+  } else if (centerId && committeeId) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE committee_id = ? AND +center_id = ?
+            ORDER BY month_key DESC`,
+      args: [committeeId, centerId],
+    };
+  } else if (centerId && year) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE center_id = ? AND month_key >= ? AND month_key <= ?
+            ORDER BY month_key DESC`,
+      args: [centerId, `${year}-01`, `${year}-12`],
+    };
+  } else if (centerId) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE center_id = ?
+            ORDER BY month_key DESC`,
+      args: [centerId],
+    };
+  } else if (committeeId && year) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE committee_id = ? AND month_key >= ? AND month_key <= ?
+            ORDER BY month_key DESC`,
+      args: [committeeId, `${year}-01`, `${year}-12`],
+    };
+  } else if (committeeId) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE committee_id = ?
+            ORDER BY month_key DESC`,
+      args: [committeeId],
+    };
+  } else if (year) {
+    statement = {
+      sql: `SELECT id, committee_id, month_key, status, payload_json, updated_at
+            FROM monthly_minutes
+            WHERE month_key >= ? AND month_key <= ?
+            ORDER BY month_key DESC`,
+      args: [`${year}-01`, `${year}-12`],
+    };
+  } else {
+    // Full export across all centers (includes committees for complete backup)
+    const [committeesRes, minutesRes] = await client.batch(
+      [
+        `SELECT id, center_id, name, organization, description, settings_json, created_at
+         FROM committees
+         ORDER BY center_id ASC, created_at ASC, id ASC`,
+        `SELECT id, committee_id, month_key, status, payload_json, updated_at
+         FROM monthly_minutes
+         ORDER BY month_key DESC`,
+      ],
+      'read',
+    );
+    return {
+      committees: committeesRes.rows.map((r) =>
+        mapCommitteeRow(r as unknown as Record<string, unknown>),
+      ),
+      minutes: minutesRes.rows
+        .map((r) => mapMinuteRow(r as unknown as Record<string, unknown>))
+        .filter((m): m is MonthlyMinute => m !== null),
+    };
+  }
+
+  const res = await client.execute(statement);
+  return {
+    minutes: res.rows
+      .map((r) => mapMinuteRow(r as unknown as Record<string, unknown>))
+      .filter((m): m is MonthlyMinute => m !== null),
+  };
+}
+
+export async function upsertCenterInTurso(
+  center: MedicalCenter,
+  initialCommittee?: Committee,
+  initialMinute?: MonthlyMinute,
+): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  const statements: InStatement[] = [buildCenterUpsertStatement(center)];
+  if (initialCommittee) {
+    statements.push(buildCommitteeUpsertStatement(initialCommittee));
+  }
+  if (initialMinute) {
+    statements.push(buildMinuteUpsertStatement(initialMinute, center.id));
+  }
+
+  if (statements.length === 1) {
+    await client.execute(statements[0]);
+    return;
+  }
+
+  await client.batch(statements, 'write');
+}
+
+/**
+ * Permanently deletes a medical center and ALL data belonging to it atomically
+ * using direct indexed deletes (`idx_minutes_center_month`, `idx_committees_center_covering`, PK).
+ */
+export async function deleteCenterInTurso(centerId: string): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  await client.batch(
+    [
+      {
+        sql: `DELETE FROM monthly_minutes WHERE center_id = ?`,
+        args: [centerId],
+      },
+      {
+        sql: `DELETE FROM committees WHERE center_id = ?`,
+        args: [centerId],
+      },
+      {
+        sql: `DELETE FROM centers WHERE id = ?`,
+        args: [centerId],
+      },
+    ],
+    'write',
+  );
+}
+
+export async function upsertCommitteeInTurso(
+  committee: Committee,
+  initialMinute?: MonthlyMinute,
+): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  if (initialMinute) {
+    await client.batch(
+      [
+        buildCommitteeUpsertStatement(committee),
+        buildMinuteUpsertStatement(
+          initialMinute,
+          committee.centerId || DEFAULT_CENTER_ID,
+        ),
+      ],
+      'write',
+    );
+    return;
+  }
+
+  await client.execute(buildCommitteeUpsertStatement(committee));
+}
+
+export async function upsertMinuteInTurso(minute: MonthlyMinute): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+  await client.execute(buildMinuteUpsertStatement(minute));
+}
+
+export async function deleteMinuteInTurso(minuteId: string): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+  await client.execute({
+    sql: `DELETE FROM monthly_minutes WHERE id = ?`,
+    args: [minuteId],
+  });
+}
+
+export async function restoreFullBackupToTurso(
+  centers: MedicalCenter[],
+  committees: Committee[],
+  minutes: MonthlyMinute[],
+  seedIfEmptyOnly = false,
+): Promise<{ applied: boolean }> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  if (seedIfEmptyOnly) {
+    const [existingCenter, existingComm] = await client.batch(
+      [
+        `SELECT id FROM centers LIMIT 1`,
+        `SELECT id FROM committees LIMIT 1`,
+      ],
+      'read',
+    );
+    if (existingCenter.rows.length > 0 || existingComm.rows.length > 0) {
+      return { applied: false };
+    }
+  }
+
+  const committeeCenterMap = new Map<string, string>();
+  for (const committee of committees) {
+    committeeCenterMap.set(committee.id, committee.centerId || DEFAULT_CENTER_ID);
+  }
+
+  const statements: InStatement[] = [];
+  if (!seedIfEmptyOnly) {
+    statements.push(`DELETE FROM monthly_minutes`);
+    statements.push(`DELETE FROM committees`);
+    statements.push(`DELETE FROM centers`);
+  }
+
+  for (const center of centers) {
+    statements.push(buildCenterUpsertStatement(center));
+  }
+  for (const committee of committees) {
+    statements.push(buildCommitteeUpsertStatement(committee));
+  }
+  for (const minute of minutes) {
+    statements.push(
+      buildMinuteUpsertStatement(
+        minute,
+        committeeCenterMap.get(minute.committeeId) ?? DEFAULT_CENTER_ID,
+      ),
+    );
+  }
+
+  if (statements.length > 0) {
+    statements.push(RECONCILE_CENTER_COUNTERS_SQL);
+    statements.push(`ANALYZE`);
+    await client.batch(statements, 'write');
+  }
+
+  return { applied: true };
+}

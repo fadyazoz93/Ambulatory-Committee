@@ -1,0 +1,2206 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Menu,
+  Printer,
+  ChevronRight,
+  ChevronLeft,
+  FileText,
+  Users,
+  Table2,
+  Eye,
+  Settings,
+  Archive,
+  LogOut,
+} from 'lucide-react';
+import {
+  AppDataState,
+  CenterStats,
+  Committee,
+  CommitteeMember,
+  CommitteeSettings,
+  MedicalCenter,
+  MeetingInvitation,
+  MinuteSummary,
+  MonthlyMinute,
+  PreviousMonthCandidate,
+  TopicCategory,
+  TopicItem,
+  WorkspaceSection,
+} from './types/minutes';
+import {
+  ARABIC_WEEKDAYS,
+  MEETING_WEEK_ORDINALS,
+  buildPreviousMonthCandidates,
+  calculateScheduledMeetingDate,
+  createEmptyMinute,
+  findPreviousMinute,
+  formatArabicDate,
+  formatMeetingNumberArabic,
+  formatMonthKeyArabic,
+  generateId,
+  getArabicWeekday,
+  getNextMonthKey,
+  getPreviousMonthKey,
+} from './utils/months';
+import {
+  buildDefaultCommitteeSettings,
+  createStarterCommitteeForCenter,
+  exportAppBackupJson,
+  exportMinuteTopicsCsv,
+  loadAppData,
+  normalizeAppDataState,
+  saveAppData,
+} from './utils/storage';
+import { Sidebar } from './components/Sidebar';
+import { InvitationSection } from './components/InvitationSection';
+import { MembersSection } from './components/MembersSection';
+import { TopicsSection } from './components/TopicsSection';
+import { OfficialPrintView } from './components/OfficialPrintView';
+import { SettingsSection } from './components/SettingsSection';
+import { ArchiveSection } from './components/ArchiveSection';
+import {
+  CenterLoginPage,
+  CenterScheduleSelection,
+} from './components/CenterLoginPage';
+import {
+  AnimatedAlertBell,
+  AnimatedStatusCheck,
+} from './components/MedicalIcons';
+import {
+  deleteCenterFromTurso,
+  deleteMinuteFromTurso,
+  fetchTursoArchive,
+  fetchTursoBootstrap,
+  fetchTursoMinutesWindow,
+  restoreBackupToTurso,
+  saveCenterToTurso,
+  saveCommitteeToTurso,
+  saveMinuteToTurso,
+  StorageBackendMode,
+} from './utils/tursoApi';
+
+function minuteToSummary(minute: MonthlyMinute): MinuteSummary {
+  return {
+    id: minute.id,
+    committeeId: minute.committeeId,
+    monthKey: minute.monthKey,
+    meetingNumber:
+      minute.invitation.meetingNumber || formatMeetingNumberArabic(minute.monthKey),
+    meetingDate: minute.invitation.date ?? '',
+    topicsCount:
+      minute.accomplishedTopics.length +
+      minute.notAccomplishedTopics.length +
+      minute.currentTopics.length,
+    membersCount: minute.members.length,
+    updatedAt: minute.updatedAt,
+  };
+}
+
+function mergeCommitteesLists(
+  existing: Committee[],
+  incoming: Committee[],
+): Committee[] {
+  const byId = new Map<string, Committee>();
+  for (const c of existing) byId.set(c.id, c);
+  for (const c of incoming) byId.set(c.id, c);
+  return Array.from(byId.values());
+}
+
+function mergeMinutesLists(
+  existing: MonthlyMinute[],
+  incoming: MonthlyMinute[],
+): MonthlyMinute[] {
+  const byKey = new Map<string, MonthlyMinute>();
+  for (const m of existing) {
+    byKey.set(`${m.committeeId}::${m.monthKey}`, m);
+  }
+  for (const m of incoming) {
+    byKey.set(`${m.committeeId}::${m.monthKey}`, m);
+  }
+  return Array.from(byKey.values());
+}
+
+function groupSummariesByCommittee(
+  summaries: MinuteSummary[],
+): Record<string, MinuteSummary[]> {
+  const grouped: Record<string, MinuteSummary[]> = {};
+  for (const s of summaries) {
+    if (!grouped[s.committeeId]) grouped[s.committeeId] = [];
+    grouped[s.committeeId].push(s);
+  }
+  return grouped;
+}
+
+function computeLocalCenterStats(
+  state: AppDataState,
+): Record<string, CenterStats> {
+  const commByCenter = new Map<string, string[]>();
+  for (const c of state.committees) {
+    const list = commByCenter.get(c.centerId) ?? [];
+    list.push(c.id);
+    commByCenter.set(c.centerId, list);
+  }
+  const minsByComm = new Map<string, number>();
+  for (const m of state.minutes) {
+    minsByComm.set(m.committeeId, (minsByComm.get(m.committeeId) ?? 0) + 1);
+  }
+
+  const stats: Record<string, CenterStats> = {};
+  for (const center of state.centers) {
+    const commIds = commByCenter.get(center.id) ?? [];
+    let minutesCount = 0;
+    for (const cid of commIds) {
+      minutesCount += minsByComm.get(cid) ?? 0;
+    }
+    stats[center.id] = {
+      centerId: center.id,
+      committeesCount: commIds.length,
+      minutesCount,
+    };
+  }
+  return stats;
+}
+
+export default function App() {
+  const initialLocalDataRef = useRef<AppDataState | null>(null);
+  if (!initialLocalDataRef.current) {
+    initialLocalDataRef.current = loadAppData();
+  }
+  const initialLocal = initialLocalDataRef.current;
+
+  const [data, setData] = useState<AppDataState>(initialLocal);
+  const [storageMode, setStorageMode] = useState<StorageBackendMode>('local');
+  const storageModeRef = useRef<StorageBackendMode>('local');
+
+  const [tursoCenterStats, setTursoCenterStats] = useState<
+    Record<string, CenterStats>
+  >({});
+  const [summariesByCommittee, setSummariesByCommittee] = useState<
+    Record<string, MinuteSummary[]>
+  >(() => groupSummariesByCommittee(initialLocal.minutes.map(minuteToSummary)));
+
+  const loadedCentersRef = useRef<Set<string>>(new Set());
+  const archiveLoadedCentersRef = useRef<Set<string>>(new Set());
+  const loadedCommitteesRef = useRef<Set<string>>(new Set());
+
+  const minuteSyncTimersRef = useRef<Record<string, number>>({});
+  const committeeSyncTimersRef = useRef<Record<string, number>>({});
+
+  // Starts on the Center Login Page so the user logs into a specific medical center
+  const [activeCenterId, setActiveCenterId] = useState<string | null>(null);
+  const [isLoadingCenter, setIsLoadingCenter] = useState(false);
+
+  const [selectedCommitteeId, setSelectedCommitteeId] = useState<string>('');
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string>('2026-12');
+
+  // Invitation is always first
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('invitation');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [alertAcknowledged, setAlertAcknowledged] = useState(false);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+  };
+
+  // Persist to localStorage in local mode
+  useEffect(() => {
+    if (storageMode === 'local') {
+      saveAppData(data);
+    }
+  }, [data, storageMode]);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = window.setTimeout(() => setToastMessage(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toastMessage]);
+
+  useEffect(() => {
+    setAlertAcknowledged(false);
+  }, [activeCenterId, selectedCommitteeId, selectedMonthKey]);
+
+  // Cleanup pending debounce timers on unmount
+  useEffect(() => {
+    return () => {
+      Object.values(minuteSyncTimersRef.current).forEach((t) => window.clearTimeout(t));
+      Object.values(committeeSyncTimersRef.current).forEach((t) =>
+        window.clearTimeout(t),
+      );
+    };
+  }, []);
+
+  // Low-read Turso Bootstrap on initial mount (fetches ONLY centers list + aggregate counts)
+  useEffect(() => {
+    let cancelled = false;
+
+    const initTurso = async () => {
+      try {
+        const res = await fetchTursoBootstrap();
+        if (cancelled || res.mode !== 'turso') return;
+
+        storageModeRef.current = 'turso';
+        setStorageMode('turso');
+
+        const remoteCenters = res.centers ?? [];
+        const remoteStats = res.centerStats ?? [];
+
+        if (remoteCenters.length === 0) {
+          // Brand-new empty Turso database: seed once atomically from initial local data
+          const seeded = await restoreBackupToTurso(
+            initialLocal.centers,
+            initialLocal.committees,
+            initialLocal.minutes,
+            true,
+          );
+          if (cancelled) return;
+          if (seeded.applied) {
+            initialLocal.centers.forEach((c) => {
+              loadedCentersRef.current.add(c.id);
+              archiveLoadedCentersRef.current.add(c.id);
+            });
+            initialLocal.committees.forEach((c) => loadedCommitteesRef.current.add(c.id));
+            setTursoCenterStats(computeLocalCenterStats(initialLocal));
+            return;
+          }
+          // Another tab seeded concurrently; re-fetch centers list
+          const retry = await fetchTursoBootstrap();
+          if (cancelled || !retry.centers) return;
+          const retryStatsMap: Record<string, CenterStats> = {};
+          for (const s of retry.centerStats ?? []) retryStatsMap[s.centerId] = s;
+          setData({ centers: retry.centers, committees: [], minutes: [] });
+          setTursoCenterStats(retryStatsMap);
+          return;
+        }
+
+        const statsMap: Record<string, CenterStats> = {};
+        for (const s of remoteStats) {
+          statsMap[s.centerId] = s;
+        }
+        setData({ centers: remoteCenters, committees: [], minutes: [] });
+        setSummariesByCommittee({});
+        setTursoCenterStats(statsMap);
+      } catch {
+        // Keep localStorage fallback seamlessly if API is unavailable
+      }
+    };
+
+    void initTurso();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLocal]);
+
+  // Lazy-load full Archive for the ACTIVE CENTER ONLY when user opens the Archive tab
+  useEffect(() => {
+    if (
+      !activeCenterId ||
+      activeSection !== 'archive' ||
+      storageMode !== 'turso' ||
+      archiveLoadedCentersRef.current.has(activeCenterId)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const centerIdSnapshot = activeCenterId;
+
+    const loadCenterArchive = async () => {
+      try {
+        const res = await fetchTursoArchive({ centerId: centerIdSnapshot });
+        if (cancelled || res.mode !== 'turso') return;
+        archiveLoadedCentersRef.current.add(centerIdSnapshot);
+        setData((prev) => {
+          const merged = mergeMinutesLists(prev.minutes, res.minutes);
+          const centerCommIds = new Set(
+            prev.committees
+              .filter((c) => c.centerId === centerIdSnapshot)
+              .map((c) => c.id),
+          );
+          centerCommIds.forEach((id) => loadedCommitteesRef.current.add(id));
+          const centerMins = merged.filter((m) => centerCommIds.has(m.committeeId));
+          const groupedForCenter = groupSummariesByCommittee(
+            centerMins.map(minuteToSummary),
+          );
+          setSummariesByCommittee((prevSum) => ({
+            ...prevSum,
+            ...groupedForCenter,
+          }));
+          setTursoCenterStats((prevStats) => ({
+            ...prevStats,
+            [centerIdSnapshot]: {
+              centerId: centerIdSnapshot,
+              committeesCount: centerCommIds.size,
+              minutesCount: centerMins.length,
+            },
+          }));
+          return { ...prev, minutes: merged };
+        });
+      } catch {
+        showToast('تعذر تحميل الأرشيف من قاعدة البيانات');
+      }
+    };
+
+    void loadCenterArchive();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCenterId, activeSection, storageMode]);
+
+  const adjustCenterStatsDelta = (
+    centerId: string,
+    committeesDelta: number,
+    minutesDelta: number,
+  ) => {
+    setTursoCenterStats((prev) => {
+      const curr = prev[centerId] ?? {
+        centerId,
+        committeesCount: 0,
+        minutesCount: 0,
+      };
+      return {
+        ...prev,
+        [centerId]: {
+          centerId,
+          committeesCount: Math.max(0, curr.committeesCount + committeesDelta),
+          minutesCount: Math.max(0, curr.minutesCount + minutesDelta),
+        },
+      };
+    });
+  };
+
+  const upsertLocalSummary = (minute: MonthlyMinute) => {
+    const summary = minuteToSummary(minute);
+    setSummariesByCommittee((prev) => {
+      const list = prev[minute.committeeId] ?? [];
+      const exists = list.some(
+        (s) => s.id === summary.id || s.monthKey === summary.monthKey,
+      );
+      const nextList = exists
+        ? list.map((s) =>
+            s.id === summary.id || s.monthKey === summary.monthKey ? summary : s,
+          )
+        : [summary, ...list];
+      return {
+        ...prev,
+        [minute.committeeId]: nextList.sort((a, b) =>
+          b.monthKey.localeCompare(a.monthKey),
+        ),
+      };
+    });
+  };
+
+  const scheduleMinuteSync = (minute: MonthlyMinute, immediate = false) => {
+    if (storageModeRef.current !== 'turso') return;
+    const existingTimer = minuteSyncTimersRef.current[minute.id];
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      delete minuteSyncTimersRef.current[minute.id];
+    }
+
+    const run = async () => {
+      try {
+        await saveMinuteToTurso(minute);
+      } catch {
+        showToast('تعذر مزامنة التعديلات مع قاعدة البيانات');
+      }
+    };
+
+    if (immediate) {
+      void run();
+      return;
+    }
+
+    minuteSyncTimersRef.current[minute.id] = window.setTimeout(() => {
+      delete minuteSyncTimersRef.current[minute.id];
+      void run();
+    }, 700);
+  };
+
+  const scheduleCommitteeSync = (
+    committee: Committee,
+    initialMinute?: MonthlyMinute,
+    immediate = false,
+  ) => {
+    if (storageModeRef.current !== 'turso') return;
+    const existingTimer = committeeSyncTimersRef.current[committee.id];
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      delete committeeSyncTimersRef.current[committee.id];
+    }
+
+    const run = async () => {
+      try {
+        await saveCommitteeToTurso(committee, initialMinute);
+      } catch {
+        showToast('تعذر حفظ بيانات اللجنة في قاعدة البيانات');
+      }
+    };
+
+    if (immediate) {
+      void run();
+      return;
+    }
+
+    committeeSyncTimersRef.current[committee.id] = window.setTimeout(() => {
+      delete committeeSyncTimersRef.current[committee.id];
+      void run();
+    }, 700);
+  };
+
+  // =========================================================================
+  // CENTER STATS, ISOLATION & NAVIGATION
+  // =========================================================================
+
+  const centerStatsMap: Record<string, CenterStats> = useMemo(() => {
+    const localComputed = computeLocalCenterStats(data);
+    if (storageMode === 'local') return localComputed;
+
+    const merged: Record<string, CenterStats> = {};
+    for (const center of data.centers) {
+      if (archiveLoadedCentersRef.current.has(center.id)) {
+        merged[center.id] = localComputed[center.id];
+      } else {
+        merged[center.id] = tursoCenterStats[center.id] ?? localComputed[center.id];
+      }
+    }
+    return merged;
+  }, [data, storageMode, tursoCenterStats]);
+
+  const activeCenter: MedicalCenter | undefined = useMemo(
+    () =>
+      activeCenterId
+        ? data.centers.find((c) => c.id === activeCenterId)
+        : undefined,
+    [data.centers, activeCenterId],
+  );
+
+  // Strictly isolated committees & minutes belonging ONLY to the active center
+  const centerCommittees: Committee[] = useMemo(() => {
+    if (!activeCenter) return [];
+    return data.committees.filter((c) => c.centerId === activeCenter.id);
+  }, [data.committees, activeCenter]);
+
+  const centerCommitteeIds = useMemo(
+    () => new Set(centerCommittees.map((c) => c.id)),
+    [centerCommittees],
+  );
+
+  const centerMinutes: MonthlyMinute[] = useMemo(() => {
+    if (!activeCenter) return [];
+    return data.minutes.filter((m) => centerCommitteeIds.has(m.committeeId));
+  }, [data.minutes, activeCenter, centerCommitteeIds]);
+
+  const activeCommittee: Committee | undefined = useMemo(
+    () =>
+      centerCommittees.find((c) => c.id === selectedCommitteeId) ??
+      centerCommittees[0],
+    [centerCommittees, selectedCommitteeId],
+  );
+
+  const committeeMinutes = useMemo(() => {
+    if (!activeCommittee) return [];
+    return centerMinutes.filter((m) => m.committeeId === activeCommittee.id);
+  }, [centerMinutes, activeCommittee]);
+
+  const activeCommitteeSummaries: MinuteSummary[] = useMemo(() => {
+    if (!activeCommittee) return [];
+    const fromState = summariesByCommittee[activeCommittee.id] ?? [];
+    const byMonth = new Map<string, MinuteSummary>();
+    for (const s of fromState) {
+      byMonth.set(s.monthKey, s);
+    }
+    for (const m of committeeMinutes) {
+      byMonth.set(m.monthKey, minuteToSummary(m));
+    }
+    return Array.from(byMonth.values()).sort((a, b) =>
+      b.monthKey.localeCompare(a.monthKey),
+    );
+  }, [activeCommittee, summariesByCommittee, committeeMinutes]);
+
+  const activeMinute: MonthlyMinute | undefined = useMemo(() => {
+    if (!activeCommittee) return undefined;
+    return (
+      committeeMinutes.find((m) => m.monthKey === selectedMonthKey) ??
+      [...committeeMinutes].sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0]
+    );
+  }, [activeCommittee, committeeMinutes, selectedMonthKey]);
+
+  const { minute: previousMinute, isExactPreviousMonth } = useMemo(() => {
+    if (!activeCommittee || !activeMinute) {
+      return { minute: null, isExactPreviousMonth: false };
+    }
+    return findPreviousMinute(
+      centerMinutes,
+      activeCommittee.id,
+      activeMinute.monthKey,
+    );
+  }, [centerMinutes, activeCommittee, activeMinute]);
+
+  const previousCandidates: PreviousMonthCandidate[] = useMemo(() => {
+    if (!activeMinute) return [];
+    return buildPreviousMonthCandidates(activeMinute, previousMinute);
+  }, [activeMinute, previousMinute]);
+
+  const pendingPreviousCount = useMemo(
+    () => previousCandidates.filter((c) => c.decision === 'pending').length,
+    [previousCandidates],
+  );
+
+  const memberNames = useMemo(
+    () =>
+      activeMinute
+        ? activeMinute.members.map((m) => m.name).filter((n) => n.trim().length > 0)
+        : [],
+    [activeMinute],
+  );
+
+  const handleLoginCenter = async (
+    centerId: string,
+    scheduleOverride?: CenterScheduleSelection,
+  ) => {
+    const targetCenter = data.centers.find((c) => c.id === centerId);
+    if (!targetCenter) return;
+
+    setIsLoadingCenter(true);
+    try {
+      let currentCommittees = data.committees;
+      let currentMinutes = data.minutes;
+
+      // Lazy-load this center's data from Turso if not already cached
+      if (
+        storageModeRef.current === 'turso' &&
+        !loadedCentersRef.current.has(centerId)
+      ) {
+        const res = await fetchTursoBootstrap(centerId, undefined, undefined, false);
+        loadedCentersRef.current.add(centerId);
+
+        const remoteCommittees = (res.committees ?? []).map((c) => {
+          const latestForComm = (res.minutes ?? [])
+            .filter((m) => m.committeeId === c.id)
+            .sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0];
+          return {
+            ...c,
+            centerId: c.centerId || centerId,
+            settings: buildDefaultCommitteeSettings(c, latestForComm),
+          };
+        });
+        const remoteMinutes = res.minutes ?? [];
+
+        currentCommittees = mergeCommitteesLists(currentCommittees, remoteCommittees);
+        currentMinutes = mergeMinutesLists(currentMinutes, remoteMinutes);
+
+        setData((prev) => ({
+          ...prev,
+          committees: mergeCommitteesLists(prev.committees, remoteCommittees),
+          minutes: mergeMinutesLists(prev.minutes, remoteMinutes),
+        }));
+
+        if (res.activeCommitteeId) {
+          loadedCommitteesRef.current.add(res.activeCommitteeId);
+          setSummariesByCommittee((prev) => ({
+            ...prev,
+            [res.activeCommitteeId as string]: res.summaries ?? [],
+          }));
+        }
+        if (res.centerStats) {
+          const statsMap: Record<string, CenterStats> = {};
+          for (const s of res.centerStats) statsMap[s.centerId] = s;
+          setTursoCenterStats((prev) => ({ ...prev, ...statsMap }));
+        }
+      }
+
+      // Check if the user set or updated the automatic monthly schedule from the login card
+      const prevWeekday =
+        typeof targetCenter.meetingWeekday === 'number'
+          ? targetCenter.meetingWeekday
+          : null;
+      const prevOrdinal = targetCenter.meetingWeekOrdinal ?? 'first';
+      const hasScheduleChanged =
+        scheduleOverride !== undefined &&
+        (scheduleOverride.meetingWeekday !== prevWeekday ||
+          scheduleOverride.meetingWeekOrdinal !== prevOrdinal);
+
+      const effectiveCenter: MedicalCenter = hasScheduleChanged
+        ? {
+            ...targetCenter,
+            meetingWeekday: scheduleOverride.meetingWeekday,
+            meetingWeekOrdinal: scheduleOverride.meetingWeekOrdinal,
+          }
+        : targetCenter;
+
+      if (hasScheduleChanged) {
+        const updatedCenterCommittees: Committee[] = [];
+        currentCommittees = currentCommittees.map((c) => {
+          if (c.centerId !== centerId) return c;
+          const updatedComm: Committee = {
+            ...c,
+            settings: {
+              ...buildDefaultCommitteeSettings(c),
+              meetingWeekday: effectiveCenter.meetingWeekday,
+              meetingWeekOrdinal: effectiveCenter.meetingWeekOrdinal,
+            },
+          };
+          updatedCenterCommittees.push(updatedComm);
+          return updatedComm;
+        });
+
+        setData((prev) => ({
+          ...prev,
+          centers: prev.centers.map((c) =>
+            c.id === centerId ? effectiveCenter : c,
+          ),
+          committees: prev.committees.map((c) => {
+            const matched = updatedCenterCommittees.find((uc) => uc.id === c.id);
+            return matched ?? c;
+          }),
+        }));
+
+        if (storageModeRef.current === 'turso') {
+          void saveCenterToTurso(effectiveCenter).catch(() => {
+            showToast('تعذر حفظ موعد الاجتماع التلقائي للمركز');
+          });
+          updatedCenterCommittees.forEach((uc) => scheduleCommitteeSync(uc, undefined, true));
+        }
+      }
+
+      const thisCenterCommittees = currentCommittees.filter(
+        (c) => c.centerId === centerId,
+      );
+
+      // Ensure the center has at least one committee & minute so workspace is immediately usable
+      if (thisCenterCommittees.length === 0) {
+        const { committee, minute } = createStarterCommitteeForCenter(
+          effectiveCenter,
+          '2026-12',
+        );
+        loadedCentersRef.current.add(centerId);
+        loadedCommitteesRef.current.add(committee.id);
+        setData((prev) => ({
+          ...prev,
+          committees: [...prev.committees, committee],
+          minutes: [...prev.minutes, minute],
+        }));
+        upsertLocalSummary(minute);
+        adjustCenterStatsDelta(centerId, 1, 1);
+        scheduleCommitteeSync(committee, minute, true);
+
+        setActiveCenterId(centerId);
+        setSelectedCommitteeId(committee.id);
+        setSelectedMonthKey(minute.monthKey);
+        setActiveSection('invitation');
+        showToast(`تم الدخول إلى ${effectiveCenter.name}`);
+        return;
+      }
+
+      const firstCommittee = thisCenterCommittees[0];
+      const commMins = currentMinutes
+        .filter((m) => m.committeeId === firstCommittee.id)
+        .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+
+      let targetMonth = commMins[0]?.monthKey;
+      if (!targetMonth) {
+        const freshMinute = createEmptyMinute(firstCommittee, '2026-12', null);
+        setData((prev) => ({
+          ...prev,
+          minutes: [...prev.minutes, freshMinute],
+        }));
+        upsertLocalSummary(freshMinute);
+        adjustCenterStatsDelta(centerId, 0, 1);
+        scheduleMinuteSync(freshMinute, true);
+        targetMonth = freshMinute.monthKey;
+      } else if (
+        hasScheduleChanged &&
+        typeof effectiveCenter.meetingWeekday === 'number' &&
+        commMins[0]
+      ) {
+        const latestMin = commMins[0];
+        const scheduledDate = calculateScheduledMeetingDate(
+          latestMin.monthKey,
+          effectiveCenter.meetingWeekday,
+          effectiveCenter.meetingWeekOrdinal,
+        );
+        if (scheduledDate && scheduledDate !== latestMin.invitation.date) {
+          const updatedMinute: MonthlyMinute = {
+            ...latestMin,
+            invitation: {
+              ...latestMin.invitation,
+              date: scheduledDate,
+            },
+            updatedAt: new Date().toISOString(),
+          };
+          setData((prev) => ({
+            ...prev,
+            minutes: prev.minutes.map((m) =>
+              m.id === updatedMinute.id ? updatedMinute : m,
+            ),
+          }));
+          upsertLocalSummary(updatedMinute);
+          scheduleMinuteSync(updatedMinute, true);
+        }
+      }
+
+      setActiveCenterId(centerId);
+      setSelectedCommitteeId(firstCommittee.id);
+      setSelectedMonthKey(targetMonth);
+      setActiveSection('invitation');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (hasScheduleChanged && typeof effectiveCenter.meetingWeekday === 'number') {
+        const scheduledPreview = calculateScheduledMeetingDate(
+          targetMonth,
+          effectiveCenter.meetingWeekday,
+          effectiveCenter.meetingWeekOrdinal,
+        );
+        showToast(
+          scheduledPreview
+            ? `تم الدخول إلى ${effectiveCenter.name} وتحديث موعد الاجتماع إلى ${getArabicWeekday(scheduledPreview)} ${formatArabicDate(scheduledPreview)}`
+            : `تم الدخول إلى ${effectiveCenter.name} وحفظ موعد الاجتماع التلقائي`,
+        );
+      } else {
+        showToast(`تم الدخول إلى ${effectiveCenter.name}`);
+      }
+    } catch {
+      showToast('تعذر تحميل بيانات المركز من قاعدة البيانات');
+    } finally {
+      setIsLoadingCenter(false);
+    }
+  };
+
+  const handleLogoutToCenterLogin = () => {
+    setActiveCenterId(null);
+    setSelectedCommitteeId('');
+    setActiveSection('invitation');
+    setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleAddCenter = (
+    name: string,
+    organization: string,
+    description: string,
+    loginAfterCreate: boolean,
+    schedule?: CenterScheduleSelection,
+  ) => {
+    const newCenter: MedicalCenter = {
+      id: generateId('center'),
+      name: name.trim(),
+      organization: organization.trim(),
+      description: description.trim(),
+      createdAt: new Date().toISOString(),
+      meetingWeekday:
+        typeof schedule?.meetingWeekday === 'number'
+          ? schedule.meetingWeekday
+          : null,
+      meetingWeekOrdinal: schedule?.meetingWeekOrdinal ?? 'first',
+    };
+
+    const { committee, minute } = createStarterCommitteeForCenter(
+      newCenter,
+      '2026-12',
+    );
+
+    loadedCentersRef.current.add(newCenter.id);
+    archiveLoadedCentersRef.current.add(newCenter.id);
+    loadedCommitteesRef.current.add(committee.id);
+
+    setData((prev) => ({
+      centers: [...prev.centers, newCenter],
+      committees: [...prev.committees, committee],
+      minutes: [...prev.minutes, minute],
+    }));
+    upsertLocalSummary(minute);
+    setTursoCenterStats((prev) => ({
+      ...prev,
+      [newCenter.id]: {
+        centerId: newCenter.id,
+        committeesCount: 1,
+        minutesCount: 1,
+      },
+    }));
+
+    if (storageModeRef.current === 'turso') {
+      void saveCenterToTurso(newCenter, committee, minute).catch(() => {
+        showToast('تعذر حفظ المركز الجديد في قاعدة البيانات');
+      });
+    }
+
+    if (loginAfterCreate) {
+      setActiveCenterId(newCenter.id);
+      setSelectedCommitteeId(committee.id);
+      setSelectedMonthKey(minute.monthKey);
+      setActiveSection('invitation');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      showToast(`تم إنشاء المركز «${newCenter.name}» والدخول إليه بنجاح`);
+    } else {
+      showToast(`تم إضافة المركز «${newCenter.name}» إلى قائمة المراكز`);
+    }
+  };
+
+  const handleUpdateCenterSchedule = (
+    centerId: string,
+    schedule: CenterScheduleSelection,
+  ) => {
+    const targetCenter = data.centers.find((c) => c.id === centerId);
+    if (!targetCenter) return;
+
+    const updatedCenter: MedicalCenter = {
+      ...targetCenter,
+      meetingWeekday:
+        typeof schedule.meetingWeekday === 'number'
+          ? schedule.meetingWeekday
+          : null,
+      meetingWeekOrdinal: schedule.meetingWeekOrdinal,
+    };
+
+    const updatedCenterCommittees: Committee[] = [];
+    const updatedMinutesMap = new Map<string, MonthlyMinute>();
+
+    const nextCommittees = data.committees.map((c) => {
+      if (c.centerId !== centerId) return c;
+      const updatedComm: Committee = {
+        ...c,
+        settings: {
+          ...buildDefaultCommitteeSettings(c),
+          meetingWeekday: updatedCenter.meetingWeekday,
+          meetingWeekOrdinal: updatedCenter.meetingWeekOrdinal,
+        },
+      };
+      updatedCenterCommittees.push(updatedComm);
+      return updatedComm;
+    });
+
+    // If a weekday is selected, immediately update the active minute's date (when inside this center)
+    // or the latest minute of this center's loaded committees so the change is reflected right away.
+    if (typeof updatedCenter.meetingWeekday === 'number') {
+      if (activeCenterId === centerId && activeMinute) {
+        const scheduledDate = calculateScheduledMeetingDate(
+          activeMinute.monthKey,
+          updatedCenter.meetingWeekday,
+          updatedCenter.meetingWeekOrdinal,
+        );
+        if (scheduledDate && scheduledDate !== activeMinute.invitation.date) {
+          updatedMinutesMap.set(activeMinute.id, {
+            ...activeMinute,
+            invitation: {
+              ...activeMinute.invitation,
+              date: scheduledDate,
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } else {
+        for (const comm of updatedCenterCommittees) {
+          const latestMin = data.minutes
+            .filter((m) => m.committeeId === comm.id)
+            .sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0];
+          if (!latestMin) continue;
+          const scheduledDate = calculateScheduledMeetingDate(
+            latestMin.monthKey,
+            updatedCenter.meetingWeekday,
+            updatedCenter.meetingWeekOrdinal,
+          );
+          if (scheduledDate && scheduledDate !== latestMin.invitation.date) {
+            updatedMinutesMap.set(latestMin.id, {
+              ...latestMin,
+              invitation: {
+                ...latestMin.invitation,
+                date: scheduledDate,
+              },
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+      }
+    }
+
+    setData((prev) => ({
+      centers: prev.centers.map((c) =>
+        c.id === centerId ? updatedCenter : c,
+      ),
+      committees: nextCommittees,
+      minutes: prev.minutes.map((m) => updatedMinutesMap.get(m.id) ?? m),
+    }));
+
+    updatedMinutesMap.forEach((m) => {
+      upsertLocalSummary(m);
+      scheduleMinuteSync(m, true);
+    });
+
+    if (storageModeRef.current === 'turso') {
+      void saveCenterToTurso(updatedCenter).catch(() => {
+        showToast('تعذر حفظ موعد الاجتماع التلقائي في قاعدة البيانات');
+      });
+      updatedCenterCommittees.forEach((uc) =>
+        scheduleCommitteeSync(uc, undefined, true),
+      );
+    }
+
+    if (typeof updatedCenter.meetingWeekday === 'number') {
+      const dayLabel =
+        ARABIC_WEEKDAYS.find((d) => d.value === updatedCenter.meetingWeekday)
+          ?.label ?? '';
+      const ordLabel =
+        MEETING_WEEK_ORDINALS.find(
+          (o) => o.value === updatedCenter.meetingWeekOrdinal,
+        )?.label ?? '';
+      showToast(
+        `تم تحديث موعد الاجتماع التلقائي لـ «${updatedCenter.name}» إلى ${dayLabel} (${ordLabel})`,
+      );
+    } else {
+      showToast(
+        `تم تحويل موعد الاجتماع لـ «${updatedCenter.name}» إلى الوضع اليدوي`,
+      );
+    }
+  };
+
+  const handleDeleteCenter = (centerId: string) => {
+    const targetCenter = data.centers.find((c) => c.id === centerId);
+    if (!targetCenter) return;
+
+    const removedCommitteeIds = new Set(
+      data.committees.filter((c) => c.centerId === centerId).map((c) => c.id),
+    );
+    const removedMinuteIds = new Set(
+      data.minutes
+        .filter((m) => removedCommitteeIds.has(m.committeeId))
+        .map((m) => m.id),
+    );
+
+    // Cancel any queued debounce timers for deleted committees or minutes
+    removedCommitteeIds.forEach((cid) => {
+      const timer = committeeSyncTimersRef.current[cid];
+      if (timer) {
+        window.clearTimeout(timer);
+        delete committeeSyncTimersRef.current[cid];
+      }
+      loadedCommitteesRef.current.delete(cid);
+    });
+    removedMinuteIds.forEach((mid) => {
+      const timer = minuteSyncTimersRef.current[mid];
+      if (timer) {
+        window.clearTimeout(timer);
+        delete minuteSyncTimersRef.current[mid];
+      }
+    });
+
+    loadedCentersRef.current.delete(centerId);
+    archiveLoadedCentersRef.current.delete(centerId);
+
+    setData((prev) => {
+      const nextCenters = prev.centers.filter((c) => c.id !== centerId);
+      const nextCommittees = prev.committees.filter((c) => c.centerId !== centerId);
+      const nextMinutes = prev.minutes.filter(
+        (m) => !removedCommitteeIds.has(m.committeeId),
+      );
+      return {
+        centers: nextCenters,
+        committees: nextCommittees,
+        minutes: nextMinutes,
+      };
+    });
+
+    setSummariesByCommittee((prev) => {
+      const next = { ...prev };
+      removedCommitteeIds.forEach((cid) => {
+        delete next[cid];
+      });
+      return next;
+    });
+
+    setTursoCenterStats((prev) => {
+      const next = { ...prev };
+      delete next[centerId];
+      return next;
+    });
+
+    if (activeCenterId === centerId) {
+      setActiveCenterId(null);
+      setSelectedCommitteeId('');
+      setActiveSection('invitation');
+    }
+
+    if (storageModeRef.current === 'turso') {
+      void deleteCenterFromTurso(centerId).catch(() => {
+        showToast('تعذر حذف بيانات المركز من قاعدة البيانات');
+      });
+    }
+
+    showToast(
+      `تم حذف المركز «${targetCenter.name}» وجميع لجانه ومحاضره نهائياً`,
+    );
+  };
+
+  // =========================================================================
+  // COMMITTEE & MINUTE HANDLERS (STRICTLY SCOPED TO ACTIVE CENTER)
+  // =========================================================================
+
+  const updateActiveMinute = (updater: (minute: MonthlyMinute) => MonthlyMinute) => {
+    if (!activeMinute) return;
+    const updated: MonthlyMinute = {
+      ...updater(activeMinute),
+      updatedAt: new Date().toISOString(),
+    };
+    setData((prev) => ({
+      ...prev,
+      minutes: prev.minutes.map((m) => (m.id === updated.id ? updated : m)),
+    }));
+    upsertLocalSummary(updated);
+    scheduleMinuteSync(updated);
+  };
+
+  const handleSelectCommittee = async (committeeId: string) => {
+    if (!activeCenter) return;
+    if (
+      storageModeRef.current === 'turso' &&
+      !loadedCommitteesRef.current.has(committeeId) &&
+      !archiveLoadedCentersRef.current.has(activeCenter.id)
+    ) {
+      try {
+        const res = await fetchTursoMinutesWindow(committeeId, undefined, true);
+        loadedCommitteesRef.current.add(committeeId);
+
+        if (res.summaries) {
+          setSummariesByCommittee((prev) => ({
+            ...prev,
+            [committeeId]: res.summaries ?? [],
+          }));
+        }
+
+        if (res.minutes.length > 0) {
+          setData((prev) => ({
+            ...prev,
+            minutes: mergeMinutesLists(prev.minutes, res.minutes),
+          }));
+          const latestRemote = [...res.minutes].sort((a, b) =>
+            b.monthKey.localeCompare(a.monthKey),
+          )[0];
+          setSelectedCommitteeId(committeeId);
+          setSelectedMonthKey(latestRemote.monthKey);
+          setActiveSection('invitation');
+          return;
+        }
+      } catch {
+        showToast('تعذر تحميل محاضر اللجنة من قاعدة البيانات');
+      }
+    }
+
+    setSelectedCommitteeId(committeeId);
+
+    const commMins = centerMinutes
+      .filter((m) => m.committeeId === committeeId)
+      .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+    if (commMins.length > 0) {
+      setSelectedMonthKey(commMins[0].monthKey);
+      setActiveSection('invitation');
+    } else {
+      const targetCommittee = centerCommittees.find((c) => c.id === committeeId);
+      if (targetCommittee) {
+        const fresh = createEmptyMinute(targetCommittee, '2026-12', null);
+        setData((prev) => ({ ...prev, minutes: [...prev.minutes, fresh] }));
+        upsertLocalSummary(fresh);
+        adjustCenterStatsDelta(activeCenter.id, 0, 1);
+        scheduleMinuteSync(fresh, true);
+        setSelectedMonthKey(fresh.monthKey);
+        setActiveSection('invitation');
+      }
+    }
+  };
+
+  const handleAddCommittee = (
+    name: string,
+    organization: string,
+    description: string,
+  ) => {
+    if (!activeCenter) return;
+    const headerLines = organization.trim()
+      ? `${activeCenter.name}\n${organization.trim()}`
+      : activeCenter.organization.trim()
+        ? `${activeCenter.organization.trim()}\n${activeCenter.name}`
+        : activeCenter.name;
+
+    const baseCommittee: Committee = {
+      id: generateId('comm'),
+      centerId: activeCenter.id,
+      name,
+      organization: headerLines,
+      description,
+      createdAt: new Date().toISOString(),
+    };
+    const newCommittee: Committee = {
+      ...baseCommittee,
+      settings: {
+        ...buildDefaultCommitteeSettings(baseCommittee),
+        headerLines,
+        approverTitle: `مدير ${activeCenter.name}`,
+        meetingWeekday:
+          typeof activeCenter.meetingWeekday === 'number'
+            ? activeCenter.meetingWeekday
+            : null,
+        meetingWeekOrdinal: activeCenter.meetingWeekOrdinal ?? 'first',
+      },
+    };
+    const initialMinute = createEmptyMinute(newCommittee, selectedMonthKey, null);
+    loadedCommitteesRef.current.add(newCommittee.id);
+    setData((prev) => ({
+      ...prev,
+      committees: [...prev.committees, newCommittee],
+      minutes: [...prev.minutes, initialMinute],
+    }));
+    upsertLocalSummary(initialMinute);
+    adjustCenterStatsDelta(activeCenter.id, 1, 1);
+    scheduleCommitteeSync(newCommittee, initialMinute, true);
+    setSelectedCommitteeId(newCommittee.id);
+    setSelectedMonthKey(initialMinute.monthKey);
+    setActiveSection('invitation');
+    showToast(`تم إنشاء ${name} ضمن ${activeCenter.name} بنجاح`);
+  };
+
+  const handleUpdateCommitteeName = (name: string) => {
+    if (!activeCommittee) return;
+    const updatedCommittee: Committee = { ...activeCommittee, name };
+    setData((prev) => ({
+      ...prev,
+      committees: prev.committees.map((c) =>
+        c.id === updatedCommittee.id ? updatedCommittee : c,
+      ),
+    }));
+    scheduleCommitteeSync(updatedCommittee);
+  };
+
+  const handleUpdateCommitteeSettings = (updated: CommitteeSettings) => {
+    if (!activeCommittee) return;
+    const updatedCommittee: Committee = {
+      ...activeCommittee,
+      organization: updated.headerLines,
+      settings: updated,
+    };
+    setData((prev) => ({
+      ...prev,
+      committees: prev.committees.map((c) =>
+        c.id === updatedCommittee.id ? updatedCommittee : c,
+      ),
+    }));
+    scheduleCommitteeSync(updatedCommittee);
+  };
+
+  const handleApplySettingsNamesToCurrentMinute = () => {
+    if (!activeCommittee || !activeMinute) return;
+    const settings = buildDefaultCommitteeSettings(activeCommittee, activeMinute);
+    updateActiveMinute((m) => ({
+      ...m,
+      invitation: {
+        ...m.invitation,
+        chairperson: settings.chairpersonName || m.invitation.chairperson,
+        secretary: settings.secretaryName || m.invitation.secretary,
+        approverTitle: settings.approverTitle || m.invitation.approverTitle,
+      },
+    }));
+    showToast('تم تطبيق أسماء رئيس اللجنة ومقرر اللجنة وجهة الاعتماد على المحضر الحالي');
+  };
+
+  const handleSelectMonth = async (targetMonthKey: string) => {
+    if (!activeCenter || !activeCommittee) return;
+
+    let currentPool = centerMinutes;
+    const commSummaries = summariesByCommittee[activeCommittee.id] ?? [];
+    const existsInMemory = currentPool.some(
+      (m) => m.committeeId === activeCommittee.id && m.monthKey === targetMonthKey,
+    );
+    const existsInRemoteSummary = commSummaries.some(
+      (s) => s.monthKey === targetMonthKey,
+    );
+    const hasUnloadedPrevSummary = commSummaries.some(
+      (s) =>
+        s.monthKey < targetMonthKey &&
+        !currentPool.some(
+          (m) => m.committeeId === activeCommittee.id && m.monthKey === s.monthKey,
+        ),
+    );
+
+    if (
+      storageModeRef.current === 'turso' &&
+      !archiveLoadedCentersRef.current.has(activeCenter.id) &&
+      ((!existsInMemory && existsInRemoteSummary) || hasUnloadedPrevSummary)
+    ) {
+      try {
+        const res = await fetchTursoMinutesWindow(
+          activeCommittee.id,
+          targetMonthKey,
+          false,
+        );
+        if (res.minutes.length > 0) {
+          currentPool = mergeMinutesLists(currentPool, res.minutes);
+          setData((prev) => ({
+            ...prev,
+            minutes: mergeMinutesLists(prev.minutes, res.minutes),
+          }));
+        }
+      } catch {
+        showToast('تعذر جلب بيانات الشهر من قاعدة البيانات');
+      }
+    }
+
+    const existing = currentPool.find(
+      (m) => m.committeeId === activeCommittee.id && m.monthKey === targetMonthKey,
+    );
+
+    const { minute: prevMin } = findPreviousMinute(
+      currentPool,
+      activeCommittee.id,
+      targetMonthKey,
+    );
+
+    if (existing) {
+      setSelectedMonthKey(targetMonthKey);
+      setActiveSection('invitation');
+      const candidates = buildPreviousMonthCandidates(existing, prevMin);
+      const hasPending = candidates.some((c) => c.decision === 'pending');
+      if (hasPending && prevMin) {
+        showToast(
+          `توجد موضوعات من ${formatMonthKeyArabic(prevMin.monthKey)} جاهزة للتحديد في الدعوة`,
+        );
+      }
+      return;
+    }
+
+    const freshMinute = createEmptyMinute(activeCommittee, targetMonthKey, prevMin);
+    setData((prev) => ({
+      ...prev,
+      minutes: [...prev.minutes, freshMinute],
+    }));
+    upsertLocalSummary(freshMinute);
+    adjustCenterStatsDelta(activeCenter.id, 0, 1);
+    scheduleMinuteSync(freshMinute, true);
+    setSelectedMonthKey(targetMonthKey);
+    setActiveSection('invitation');
+
+    const hasPrevTopics =
+      prevMin !== null &&
+      prevMin.currentTopics.length + prevMin.notAccomplishedTopics.length > 0;
+
+    if (hasPrevTopics && prevMin) {
+      showToast(
+        `تم إنشاء دعوة ${formatMeetingNumberArabic(targetMonthKey)} وجلب موضوعات ${formatMonthKeyArabic(prevMin.monthKey)}`,
+      );
+    } else {
+      showToast(`تم إنشاء دعوة ومحضر ${formatMeetingNumberArabic(targetMonthKey)}`);
+    }
+  };
+
+  const handleDeleteMonth = async (minuteId: string) => {
+    if (!activeCenter) return;
+    const targetMinute = centerMinutes.find((m) => m.id === minuteId);
+    const targetSummary = Object.values(summariesByCommittee)
+      .flat()
+      .find((s) => s.id === minuteId);
+    const targetCommitteeId = targetMinute?.committeeId ?? targetSummary?.committeeId;
+    if (!targetCommitteeId) return;
+
+    const currentSummaries = summariesByCommittee[targetCommitteeId] ?? [];
+    const remainingSummaries = currentSummaries
+      .filter((s) => s.id !== minuteId)
+      .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+    const remainingInMemory = centerMinutes
+      .filter((m) => m.id !== minuteId && m.committeeId === targetCommitteeId)
+      .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+
+    if (remainingSummaries.length === 0 && remainingInMemory.length === 0) return;
+
+    setData((prev) => ({
+      ...prev,
+      minutes: prev.minutes.filter((m) => m.id !== minuteId),
+    }));
+    setSummariesByCommittee((prev) => ({
+      ...prev,
+      [targetCommitteeId]: remainingSummaries,
+    }));
+    adjustCenterStatsDelta(activeCenter.id, 0, -1);
+
+    const nextMonthKey =
+      remainingSummaries[0]?.monthKey ?? remainingInMemory[0]?.monthKey;
+
+    if (activeMinute?.id === minuteId && nextMonthKey) {
+      const nextLoaded = remainingInMemory.some((m) => m.monthKey === nextMonthKey);
+      if (!nextLoaded && storageModeRef.current === 'turso') {
+        try {
+          const res = await fetchTursoMinutesWindow(
+            targetCommitteeId,
+            nextMonthKey,
+            false,
+          );
+          if (res.minutes.length > 0) {
+            setData((prev) => ({
+              ...prev,
+              minutes: mergeMinutesLists(prev.minutes, res.minutes),
+            }));
+          }
+        } catch {
+          // Ignore fetch failure; state updates cleanly below
+        }
+      }
+      setSelectedMonthKey(nextMonthKey);
+    }
+
+    if (storageModeRef.current === 'turso') {
+      const pendingTimer = minuteSyncTimersRef.current[minuteId];
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        delete minuteSyncTimersRef.current[minuteId];
+      }
+      void deleteMinuteFromTurso(minuteId).catch(() => {
+        showToast('تعذر حذف المحضر من قاعدة البيانات');
+      });
+    }
+
+    showToast('تم حذف المحضر من السجل');
+  };
+
+  const handleClassifyCandidate = (
+    candidate: PreviousMonthCandidate,
+    target: 'accomplished' | 'not_accomplished' | 'skipped' | 'pending',
+    overrides?: { recommendations?: string; obstacles?: string },
+  ) => {
+    const src = candidate.sourceTopic;
+
+    updateActiveMinute((minute) => {
+      const cleanedAccomplished = minute.accomplishedTopics.filter(
+        (t) => t.sourceTopicId !== src.id,
+      );
+      const cleanedNotAccomplished = minute.notAccomplishedTopics.filter(
+        (t) => t.sourceTopicId !== src.id,
+      );
+      const cleanedSkipped = minute.skippedPreviousTopicIds.filter((id) => id !== src.id);
+
+      if (target === 'pending') {
+        return {
+          ...minute,
+          accomplishedTopics: cleanedAccomplished,
+          notAccomplishedTopics: cleanedNotAccomplished,
+          skippedPreviousTopicIds: cleanedSkipped,
+        };
+      }
+
+      if (target === 'skipped') {
+        return {
+          ...minute,
+          accomplishedTopics: cleanedAccomplished,
+          notAccomplishedTopics: cleanedNotAccomplished,
+          skippedPreviousTopicIds: [...cleanedSkipped, src.id],
+        };
+      }
+
+      const carriedItem: TopicItem = {
+        id: candidate.mappedTopicId || generateId('top'),
+        topic: src.topic,
+        recommendations:
+          overrides?.recommendations?.trim() || src.recommendations || '—',
+        executionOwner: src.executionOwner || '—',
+        followupOwner: src.followupOwner || '—',
+        timeframe: src.timeframe || 'مستمر',
+        obstacles:
+          overrides?.obstacles?.trim() ||
+          (target === 'accomplished' ? '' : src.obstacles || ''),
+        sourceTopicId: src.id,
+        sourceOrigin: candidate.origin,
+      };
+
+      if (target === 'accomplished') {
+        return {
+          ...minute,
+          accomplishedTopics: [...cleanedAccomplished, carriedItem],
+          notAccomplishedTopics: cleanedNotAccomplished,
+          skippedPreviousTopicIds: cleanedSkipped,
+        };
+      }
+
+      return {
+        ...minute,
+        accomplishedTopics: cleanedAccomplished,
+        notAccomplishedTopics: [...cleanedNotAccomplished, carriedItem],
+        skippedPreviousTopicIds: cleanedSkipped,
+      };
+    });
+
+    if (target === 'accomplished') {
+      showToast('تمت الإضافة إلى «ما تم إنجازه من الاجتماع السابق» في الدعوة والجدول');
+    } else if (target === 'not_accomplished') {
+      showToast('تمت الإضافة إلى «ما لم يتم إنجازه من الاجتماع السابق» في الدعوة والجدول');
+    } else if (target === 'pending') {
+      showToast('تم إلغاء التحديد وإعادة البند لقائمة المراجعة');
+    }
+  };
+
+  const handleChangeInvitation = (updated: MeetingInvitation) => {
+    updateActiveMinute((m) => ({ ...m, invitation: updated }));
+  };
+
+  const handleChangeMembers = (members: CommitteeMember[]) => {
+    updateActiveMinute((m) => ({ ...m, members }));
+  };
+
+  const handleImportMembersFromPrevious = () => {
+    if (!previousMinute) return;
+    const copied: CommitteeMember[] = previousMinute.members.map((m) => ({
+      ...m,
+      id: generateId('mem'),
+      attendance: 'present',
+      notes: '',
+    }));
+    updateActiveMinute((m) => ({ ...m, members: copied }));
+    showToast(
+      `تم استيراد ${copied.length} أعضاء من محضر ${formatMonthKeyArabic(previousMinute.monthKey)}`,
+    );
+  };
+
+  const getListKey = (category: TopicCategory) => {
+    if (category === 'accomplished') return 'accomplishedTopics' as const;
+    if (category === 'not_accomplished') return 'notAccomplishedTopics' as const;
+    return 'currentTopics' as const;
+  };
+
+  const handleAddTopic = (category: TopicCategory, item: TopicItem) => {
+    const key = getListKey(category);
+    updateActiveMinute((m) => ({
+      ...m,
+      [key]: [...m[key], item],
+    }));
+    showToast('تمت إضافة البند إلى المحضر');
+  };
+
+  const handleQuickAddCurrentTopic = (topicTitle: string) => {
+    const item: TopicItem = {
+      id: generateId('top'),
+      topic: topicTitle,
+      recommendations: '—',
+      executionOwner: '—',
+      followupOwner: '—',
+      timeframe: 'مستمر',
+      obstacles: '',
+    };
+    handleAddTopic('current', item);
+  };
+
+  const handleChangeMonthlyRecommendations = (items: string[]) => {
+    updateActiveMinute((m) => ({ ...m, monthlyRecommendations: items }));
+  };
+
+  const handleExtractRecommendations = () => {
+    if (!activeMinute) return;
+    const extracted = [
+      ...activeMinute.currentTopics,
+      ...activeMinute.notAccomplishedTopics,
+    ]
+      .map((t) => t.recommendations.trim())
+      .filter((r) => r.length > 0 && r !== '—');
+
+    const unique = Array.from(new Set(extracted));
+    if (unique.length === 0) {
+      showToast('لا توجد إجراءات مسجلة لاستخلاص التوصيات منها بعد');
+      return;
+    }
+    updateActiveMinute((m) => ({ ...m, monthlyRecommendations: unique }));
+    showToast(`تم استخلاص ${unique.length} توصية إلى قائمة توصيات الاجتماع الشهري`);
+  };
+
+  const handleUpdateTopic = (category: TopicCategory, item: TopicItem) => {
+    const key = getListKey(category);
+    updateActiveMinute((m) => ({
+      ...m,
+      [key]: m[key].map((existing) => (existing.id === item.id ? item : existing)),
+    }));
+    showToast('تم حفظ تعديلات البند');
+  };
+
+  const handleDeleteTopic = (category: TopicCategory, topicId: string) => {
+    const key = getListKey(category);
+    updateActiveMinute((m) => ({
+      ...m,
+      [key]: m[key].filter((existing) => existing.id !== topicId),
+    }));
+    showToast('تم حذف البند من الجدول');
+  };
+
+  const handleMoveBetweenPreviousStatus = (
+    fromCategory: 'accomplished' | 'not_accomplished',
+    topicId: string,
+  ) => {
+    updateActiveMinute((m) => {
+      if (fromCategory === 'accomplished') {
+        const item = m.accomplishedTopics.find((t) => t.id === topicId);
+        if (!item) return m;
+        return {
+          ...m,
+          accomplishedTopics: m.accomplishedTopics.filter((t) => t.id !== topicId),
+          notAccomplishedTopics: [...m.notAccomplishedTopics, item],
+        };
+      }
+      const item = m.notAccomplishedTopics.find((t) => t.id === topicId);
+      if (!item) return m;
+      return {
+        ...m,
+        notAccomplishedTopics: m.notAccomplishedTopics.filter((t) => t.id !== topicId),
+        accomplishedTopics: [...m.accomplishedTopics, item],
+      };
+    });
+    showToast(
+      fromCategory === 'accomplished'
+        ? 'تم نقل البند إلى «ما لم يتم إنجازه»'
+        : 'تم نقل البند إلى «ما تم إنجازه»',
+    );
+  };
+
+  const handleImportBackup = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const rawParsed = JSON.parse(String(reader.result)) as Partial<AppDataState>;
+        if (
+          !rawParsed ||
+          !Array.isArray(rawParsed.committees) ||
+          !Array.isArray(rawParsed.minutes)
+        ) {
+          showToast('ملف النسخة الاحتياطية غير صالح');
+          return;
+        }
+        const normalized = normalizeAppDataState(rawParsed);
+        if (normalized.centers.length === 0) {
+          showToast('ملف النسخة الاحتياطية لا يحتوي على مراكز صالحة');
+          return;
+        }
+
+        setData(normalized);
+        loadedCentersRef.current = new Set(normalized.centers.map((c) => c.id));
+        archiveLoadedCentersRef.current = new Set(normalized.centers.map((c) => c.id));
+        loadedCommitteesRef.current = new Set(normalized.committees.map((c) => c.id));
+        setSummariesByCommittee(
+          groupSummariesByCommittee(normalized.minutes.map(minuteToSummary)),
+        );
+        setTursoCenterStats(computeLocalCenterStats(normalized));
+
+        const firstCenter = normalized.centers[0];
+        const firstComm = normalized.committees.find(
+          (c) => c.centerId === firstCenter.id,
+        );
+        setActiveCenterId(firstCenter.id);
+        setSelectedCommitteeId(firstComm?.id ?? '');
+        const firstMin = firstComm
+          ? normalized.minutes
+              .filter((m) => m.committeeId === firstComm.id)
+              .sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0]
+          : undefined;
+        if (firstMin) setSelectedMonthKey(firstMin.monthKey);
+        setActiveSection('invitation');
+
+        if (storageModeRef.current === 'turso') {
+          void restoreBackupToTurso(
+            normalized.centers,
+            normalized.committees,
+            normalized.minutes,
+            false,
+          ).catch(() => {
+            showToast('تعذر حفظ النسخة المستعادة في قاعدة البيانات');
+          });
+        }
+        showToast('تمت استعادة النسخة الاحتياطية بنجاح');
+      } catch {
+        showToast('تعذر قراءة ملف النسخة الاحتياطية');
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  };
+
+  const handleAlertBellClick = () => {
+    setAlertAcknowledged(true);
+    setActiveSection('invitation');
+    window.setTimeout(() => {
+      document
+        .getElementById('previous-month-review')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  const handleOpenArchivedMinute = (
+    committeeId: string,
+    monthKey: string,
+    targetSection: WorkspaceSection,
+  ) => {
+    setSelectedCommitteeId(committeeId);
+    setSelectedMonthKey(monthKey);
+    setActiveSection(targetSection);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleUpdateArchivedInvitation = (
+    minuteId: string,
+    invitation: MeetingInvitation,
+  ) => {
+    const existing = centerMinutes.find((m) => m.id === minuteId);
+    if (!existing) return;
+    const updated: MonthlyMinute = {
+      ...existing,
+      invitation,
+      updatedAt: new Date().toISOString(),
+    };
+    setData((prev) => ({
+      ...prev,
+      minutes: prev.minutes.map((m) => (m.id === minuteId ? updated : m)),
+    }));
+    upsertLocalSummary(updated);
+    scheduleMinuteSync(updated, true);
+    showToast('تم حفظ تعديلات بيانات المحضر في الأرشيف');
+  };
+
+  const handleUpdateArchivedTopic = (
+    minuteId: string,
+    fromCategory: TopicCategory,
+    updatedTopic: TopicItem,
+    toCategory: TopicCategory,
+  ) => {
+    const existing = centerMinutes.find((m) => m.id === minuteId);
+    if (!existing) return;
+    const fromKey = getListKey(fromCategory);
+    const toKey = getListKey(toCategory);
+    const updated: MonthlyMinute =
+      fromKey === toKey
+        ? {
+            ...existing,
+            [fromKey]: existing[fromKey].map((t) =>
+              t.id === updatedTopic.id ? updatedTopic : t,
+            ),
+            updatedAt: new Date().toISOString(),
+          }
+        : {
+            ...existing,
+            [fromKey]: existing[fromKey].filter((t) => t.id !== updatedTopic.id),
+            [toKey]: [...existing[toKey], updatedTopic],
+            updatedAt: new Date().toISOString(),
+          };
+    setData((prev) => ({
+      ...prev,
+      minutes: prev.minutes.map((m) => (m.id === minuteId ? updated : m)),
+    }));
+    upsertLocalSummary(updated);
+    scheduleMinuteSync(updated, true);
+    showToast('تم حفظ تعديل الموضوع في الأرشيف');
+  };
+
+  const handleDeleteArchivedTopic = (
+    minuteId: string,
+    category: TopicCategory,
+    topicId: string,
+  ) => {
+    const existing = centerMinutes.find((m) => m.id === minuteId);
+    if (!existing) return;
+    const key = getListKey(category);
+    const updated: MonthlyMinute = {
+      ...existing,
+      [key]: existing[key].filter((t) => t.id !== topicId),
+      updatedAt: new Date().toISOString(),
+    };
+    setData((prev) => ({
+      ...prev,
+      minutes: prev.minutes.map((m) => (m.id === minuteId ? updated : m)),
+    }));
+    upsertLocalSummary(updated);
+    scheduleMinuteSync(updated, true);
+    showToast('تم حذف الموضوع من المحضر المحفوظ');
+  };
+
+  const handleInsertTopicsIntoActiveMinute = (
+    topics: TopicItem[],
+    targetCategory: TopicCategory,
+  ) => {
+    if (!activeMinute || topics.length === 0) return;
+    const targetKey = getListKey(targetCategory);
+    const cloned: TopicItem[] = topics.map((t) => ({
+      id: generateId('top'),
+      topic: t.topic,
+      recommendations: t.recommendations,
+      executionOwner: t.executionOwner,
+      followupOwner: t.followupOwner,
+      timeframe: t.timeframe || 'مستمر',
+      obstacles: t.obstacles,
+    }));
+
+    updateActiveMinute((m) => ({
+      ...m,
+      [targetKey]: [...m[targetKey], ...cloned],
+    }));
+
+    const targetLabel =
+      targetCategory === 'accomplished'
+        ? 'ما تم إنجازه'
+        : targetCategory === 'not_accomplished'
+          ? 'ما لم يتم إنجازه'
+          : 'موضوعات الاجتماع';
+
+    showToast(
+      topics.length === 1
+        ? `تم إدراج الموضوع في «${targetLabel}» بمحضر ${formatMonthKeyArabic(activeMinute.monthKey)}`
+        : `تم إدراج ${topics.length} موضوعات في «${targetLabel}» بمحضر ${formatMonthKeyArabic(activeMinute.monthKey)}`,
+    );
+  };
+
+  const handleExportBackup = async () => {
+    if (storageModeRef.current === 'turso') {
+      try {
+        const res = await fetchTursoArchive();
+        if (res.mode === 'turso') {
+          const mergedCommittees = res.committees
+            ? mergeCommitteesLists(data.committees, res.committees)
+            : data.committees;
+          const mergedMinutes = mergeMinutesLists(data.minutes, res.minutes);
+          exportAppBackupJson({
+            centers: data.centers,
+            committees: mergedCommittees,
+            minutes: mergedMinutes,
+          });
+          showToast('تم تنزيل النسخة الاحتياطية الكاملة بنجاح');
+          return;
+        }
+      } catch {
+        // Fall back to exporting currently loaded data
+      }
+    }
+    exportAppBackupJson(data);
+    showToast('تم تنزيل النسخة الاحتياطية بنجاح');
+  };
+
+  // =========================================================================
+  // RENDER: CENTER LOGIN & MANAGEMENT PAGE WHEN NO CENTER IS ACTIVE
+  // =========================================================================
+  if (!activeCenter || !activeCommittee || !activeMinute) {
+    return (
+      <>
+        <CenterLoginPage
+          centers={data.centers}
+          centerStats={centerStatsMap}
+          referenceMonthKey={selectedMonthKey || '2026-12'}
+          isLoadingCenter={isLoadingCenter}
+          onLoginCenter={(centerId, schedule) =>
+            void handleLoginCenter(centerId, schedule)
+          }
+          onAddCenter={handleAddCenter}
+          onUpdateCenterSchedule={handleUpdateCenterSchedule}
+          onDeleteCenter={handleDeleteCenter}
+        />
+
+        {toastMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="no-print fixed bottom-5 left-4 right-4 sm:right-auto sm:left-5 z-50 inline-flex items-center gap-2.5 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-2xl shadow-lg"
+          >
+            <AnimatedStatusCheck checked={true} size={18} />
+            <span className="truncate">{toastMessage}</span>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const currentMonthLabel = formatMonthKeyArabic(activeMinute.monthKey);
+  const previousMonthLabel = previousMinute
+    ? formatMonthKeyArabic(previousMinute.monthKey)
+    : null;
+  const totalTopicsCount =
+    activeMinute.accomplishedTopics.length +
+    activeMinute.notAccomplishedTopics.length +
+    activeMinute.currentTopics.length;
+
+  const activeCommitteeSettings = buildDefaultCommitteeSettings(
+    activeCommittee,
+    activeMinute,
+  );
+
+  const activeCenterArchiveCount = Math.max(
+    centerStatsMap[activeCenter.id]?.minutesCount ?? 0,
+    centerMinutes.length,
+  );
+
+  const navTabs: {
+    id: WorkspaceSection;
+    label: string;
+    mobileLabel: string;
+    count?: number;
+    highlightPending?: boolean;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    {
+      id: 'invitation',
+      label: '١. الدعوة',
+      mobileLabel: 'الدعوة',
+      count: pendingPreviousCount > 0 ? pendingPreviousCount : undefined,
+      highlightPending: pendingPreviousCount > 0,
+      icon: FileText,
+    },
+    {
+      id: 'members',
+      label: '٢. أعضاء اللجنة',
+      mobileLabel: 'الأعضاء',
+      count: activeMinute.members.length,
+      icon: Users,
+    },
+    {
+      id: 'topics',
+      label: '٣. جداول الموضوعات',
+      mobileLabel: 'الموضوعات',
+      count: totalTopicsCount,
+      icon: Table2,
+    },
+    {
+      id: 'print_preview',
+      label: '٤. المعاينة الرسمية',
+      mobileLabel: 'المعاينة',
+      icon: Eye,
+    },
+    {
+      id: 'archive',
+      label: '٥. الأرشيف',
+      mobileLabel: 'الأرشيف',
+      count: activeCenterArchiveCount,
+      icon: Archive,
+    },
+    {
+      id: 'settings',
+      label: '٦. الإعدادات',
+      mobileLabel: 'الإعدادات',
+      icon: Settings,
+    },
+  ];
+
+  return (
+    <div className="min-h-screen flex bg-[#F8FAFC] text-slate-900">
+      <Sidebar
+        centers={data.centers}
+        activeCenter={activeCenter}
+        committees={centerCommittees}
+        selectedCommitteeId={activeCommittee.id}
+        minuteSummaries={activeCommitteeSummaries}
+        selectedMonthKey={activeMinute.monthKey}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        onSwitchCenter={(centerId) => void handleLoginCenter(centerId)}
+        onUpdateCenterSchedule={handleUpdateCenterSchedule}
+        onLogoutToCenterLogin={handleLogoutToCenterLogin}
+        onSelectCommittee={(id) => void handleSelectCommittee(id)}
+        onAddCommittee={handleAddCommittee}
+        onSelectMonth={(mk) => void handleSelectMonth(mk)}
+        onDeleteMonth={(id) => void handleDeleteMonth(id)}
+        onExportBackup={() => void handleExportBackup()}
+        onImportBackup={handleImportBackup}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Sticky Clinical Glassmorphism Top Bar */}
+        <header className="no-print glass-header sticky top-0 z-30 border-b border-[#E2E8F0] px-3 sm:px-6 lg:px-8 h-14 lg:h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden min-w-[42px] min-h-[42px] -mr-1.5 flex items-center justify-center text-slate-700 hover:text-[#0D9488] hover:bg-slate-100 rounded-xl cursor-pointer transition-colors shrink-0"
+              aria-label="فتح قائمة المراكز واللجان والأشهر"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <nav
+              aria-label="مسار الصفحة"
+              className="flex flex-col sm:flex-row sm:items-center sm:gap-2 min-w-0"
+            >
+              <span className="text-[11px] sm:text-sm font-bold text-[#0F766E] truncate leading-tight">
+                {activeCenter.name}
+              </span>
+              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                /
+              </span>
+              <span className="text-[11px] sm:text-sm font-semibold text-slate-600 truncate leading-tight">
+                {activeCommittee.name}
+              </span>
+              <span className="text-slate-300 hidden md:inline" aria-hidden="true">
+                /
+              </span>
+              <span className="hidden md:inline text-xs sm:text-sm font-bold text-slate-900 truncate leading-tight">
+                {activeMinute.invitation.meetingNumber ||
+                  formatMeetingNumberArabic(activeMinute.monthKey)}{' '}
+                ({currentMonthLabel})
+              </span>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {/* Purposeful Animated Alert Bell */}
+            <AnimatedAlertBell
+              count={pendingPreviousCount}
+              acknowledged={alertAcknowledged}
+              onClick={handleAlertBellClick}
+              title={
+                pendingPreviousCount > 0 && previousMonthLabel
+                  ? `يوجد ${pendingPreviousCount} موضوع من ${previousMonthLabel} بانتظار التحديد`
+                  : 'لا توجد موضوعات سابقة بانتظار المراجعة'
+              }
+            />
+
+            <button
+              type="button"
+              onClick={handleLogoutToCenterLogin}
+              aria-label="تغيير المركز وإدارة المراكز"
+              title="العودة لصفحة تسجيل الدخول وتغيير المركز"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 sm:px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">تغيير المركز</span>
+            </button>
+
+            {activeSection === 'print_preview' ? (
+              <button
+                type="button"
+                onClick={() => window.print()}
+                aria-label="طباعة المحضر"
+                className="group inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-[0_1px_2px_rgba(13,148,136,0.25)]"
+              >
+                <Printer className="w-4 h-4 nav-icon-interactive" aria-hidden="true" />
+                <span className="hidden sm:inline">طباعة المحضر</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveSection('print_preview')}
+                aria-label="معاينة وطباعة المحضر"
+                className="group inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-[0_1px_2px_rgba(13,148,136,0.25)]"
+              >
+                <Printer className="w-4 h-4 nav-icon-interactive" aria-hidden="true" />
+                <span className="hidden sm:inline">معاينة وطباعة</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Compact Month Switcher & Desktop Section Tabs */}
+        <div className="no-print bg-white border-b border-[#E2E8F0] px-3 sm:px-6 lg:px-8 py-2.5 lg:py-3">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+            <div className="w-full sm:w-auto inline-flex items-center justify-between sm:justify-start border border-[#E2E8F0] rounded-xl bg-white overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleSelectMonth(getPreviousMonthKey(activeMinute.monthKey))
+                }
+                className="inline-flex items-center justify-center gap-1 min-h-[42px] sm:min-h-[36px] px-3 text-xs font-semibold text-slate-700 hover:bg-[#F8FAFC] hover:text-[#0D9488] border-l border-[#E2E8F0] transition-colors whitespace-nowrap cursor-pointer"
+                title="الانتقال إلى الشهر السابق"
+              >
+                <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                <span>السابق</span>
+              </button>
+              <div className="flex-1 sm:flex-initial text-center px-3 sm:px-4 py-1.5 text-sm font-bold text-slate-900 font-metric whitespace-nowrap bg-[#F8FAFC]">
+                {currentMonthLabel}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleSelectMonth(getNextMonthKey(activeMinute.monthKey))
+                }
+                className="inline-flex items-center justify-center gap-1 min-h-[42px] sm:min-h-[36px] px-3 text-xs font-semibold text-slate-700 hover:bg-[#F8FAFC] hover:text-[#0D9488] border-r border-[#E2E8F0] transition-colors whitespace-nowrap cursor-pointer"
+                title="الانتقال أو إنشاء محضر الشهر التالي"
+              >
+                <span>التالي</span>
+                <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Desktop Horizontal Section Tabs */}
+            <div
+              role="tablist"
+              aria-label="أقسام المحضر"
+              className="hidden lg:flex items-center gap-1 overflow-x-auto pb-0.5 -mx-1 px-1"
+            >
+              {navTabs.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeSection === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    role="tab"
+                    type="button"
+                    aria-selected={isActive}
+                    onClick={() => setActiveSection(tab.id)}
+                    className={`group inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
+                      isActive
+                        ? 'nav-tab-active bg-[#0D9488] text-white shadow-[0_1px_3px_rgba(13,148,136,0.28)]'
+                        : 'text-slate-600 hover:text-[#0D9488] hover:bg-[#0D9488]/[0.07]'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 nav-icon-interactive ${
+                        isActive
+                          ? 'text-white'
+                          : 'text-slate-500 group-hover:text-[#0D9488]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{tab.label}</span>
+                    {typeof tab.count === 'number' && (
+                      <span
+                        className={`font-metric text-[11px] px-1.5 py-0.5 rounded-full ${
+                          isActive
+                            ? 'bg-white/20 text-white'
+                            : tab.highlightPending
+                              ? 'bg-[#FEF3C7] text-[#B45309] font-bold'
+                              : 'bg-[#F1F5F9] text-slate-600'
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <main className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-5 lg:py-6 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto space-y-4 sm:space-y-5">
+          {activeSection === 'invitation' && (
+            <InvitationSection
+              committee={activeCommittee}
+              minute={activeMinute}
+              previousMinute={previousMinute}
+              isExactPreviousMonth={isExactPreviousMonth}
+              previousCandidates={previousCandidates}
+              onChangeInvitation={handleChangeInvitation}
+              onClassifyCandidate={handleClassifyCandidate}
+              onQuickAddCurrentTopic={handleQuickAddCurrentTopic}
+              onSelectMonth={(mk) => void handleSelectMonth(mk)}
+            />
+          )}
+
+          {activeSection === 'members' && (
+            <MembersSection
+              members={activeMinute.members}
+              previousMonthKey={previousMinute?.monthKey ?? null}
+              hasPreviousMembers={
+                previousMinute !== null && previousMinute.members.length > 0
+              }
+              onChangeMembers={handleChangeMembers}
+              onImportFromPreviousMonth={handleImportMembersFromPrevious}
+            />
+          )}
+
+          {activeSection === 'topics' && (
+            <TopicsSection
+              accomplishedTopics={activeMinute.accomplishedTopics}
+              notAccomplishedTopics={activeMinute.notAccomplishedTopics}
+              currentTopics={activeMinute.currentTopics}
+              monthlyRecommendations={activeMinute.monthlyRecommendations ?? []}
+              memberNames={memberNames}
+              onAddTopic={handleAddTopic}
+              onUpdateTopic={handleUpdateTopic}
+              onDeleteTopic={handleDeleteTopic}
+              onMoveBetweenPreviousStatus={handleMoveBetweenPreviousStatus}
+              onChangeMonthlyRecommendations={handleChangeMonthlyRecommendations}
+              onExtractRecommendations={handleExtractRecommendations}
+            />
+          )}
+
+          {activeSection === 'print_preview' && (
+            <OfficialPrintView
+              committee={activeCommittee}
+              minute={activeMinute}
+              previousMonthKey={previousMinute?.monthKey}
+              onExportCsv={() => {
+                exportMinuteTopicsCsv(activeMinute, activeCommittee.name);
+                showToast('تم تصدير جداول المحضر بصيغة CSV');
+              }}
+            />
+          )}
+
+          {activeSection === 'archive' && (
+            <ArchiveSection
+              key={activeCenter.id}
+              centerName={activeCenter.name}
+              committees={centerCommittees}
+              minutes={centerMinutes}
+              activeCommitteeId={activeCommittee.id}
+              activeMinute={activeMinute}
+              memberNames={memberNames}
+              onOpenMinute={handleOpenArchivedMinute}
+              onUpdateArchivedInvitation={handleUpdateArchivedInvitation}
+              onUpdateArchivedTopic={handleUpdateArchivedTopic}
+              onDeleteArchivedTopic={handleDeleteArchivedTopic}
+              onDeleteArchivedMinute={(id) => void handleDeleteMonth(id)}
+              onInsertTopicsIntoActiveMinute={handleInsertTopicsIntoActiveMinute}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeSection === 'settings' && (
+            <SettingsSection
+              committee={activeCommittee}
+              monthKey={activeMinute.monthKey}
+              settings={activeCommitteeSettings}
+              memberNames={memberNames}
+              onChangeCommitteeName={handleUpdateCommitteeName}
+              onChangeSettings={handleUpdateCommitteeSettings}
+              onApplyNamesToCurrentMinute={handleApplySettingsNamesToCurrentMinute}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Fixed Thumb-Zone Bottom Tab Bar */}
+      <nav
+        aria-label="التنقل السريع للهاتف"
+        className="no-print lg:hidden fixed bottom-0 inset-x-0 z-40 glass-header border-t border-[#E2E8F0] pb-safe shadow-[0_-2px_10px_rgba(15,23,42,0.05)]"
+      >
+        <div className="grid grid-cols-6 h-16 max-w-lg mx-auto px-0.5">
+          {navTabs.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeSection === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => {
+                  setActiveSection(tab.id);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className={`relative flex flex-col items-center justify-center gap-1 min-h-[48px] px-0.5 transition-colors cursor-pointer ${
+                  isActive ? 'text-[#0D9488]' : 'text-slate-500 active:text-[#0D9488]'
+                }`}
+              >
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 inset-x-2 h-[3px] rounded-b-full bg-[#0D9488]"
+                  />
+                )}
+                <span className="relative inline-flex items-center justify-center">
+                  <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
+                  {tab.highlightPending && typeof tab.count === 'number' && (
+                    <span className="font-metric absolute -top-1.5 -left-2.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#F59E0B] text-white text-[9px] font-bold flex items-center justify-center leading-none">
+                      {tab.count}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[9.5px] font-semibold leading-none whitespace-nowrap">
+                  {tab.mobileLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print fixed bottom-20 lg:bottom-5 left-4 right-4 sm:right-auto sm:left-5 z-50 inline-flex items-center gap-2.5 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-2xl shadow-lg"
+        >
+          <AnimatedStatusCheck checked={true} size={18} />
+          <span className="truncate">{toastMessage}</span>
+        </div>
+      )}
+    </div>
+  );
+}
