@@ -7,7 +7,6 @@ export type TopicCategory = 'accomplished' | 'not_accomplished' | 'current';
 export type MeetingWeekOrdinal = 'first' | 'second' | 'third' | 'fourth' | 'last';
 
 export type WorkspaceSection =
-  | 'invitation'
   | 'members'
   | 'topics'
   | 'print_preview'
@@ -67,6 +66,8 @@ export interface MonthlyMinute {
   accomplishedTopics: TopicItem[];
   notAccomplishedTopics: TopicItem[];
   currentTopics: TopicItem[];
+  /** Performance indicators displayed under "مؤشرات الأداء" in the official minute */
+  performanceIndicators?: string[];
   /** Numbered closing recommendations list ("توصيات الاجتماع الشهري") */
   monthlyRecommendations?: string[];
   /** Source topic IDs explicitly skipped/dismissed during previous-month review */

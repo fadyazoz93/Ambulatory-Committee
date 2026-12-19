@@ -4,7 +4,6 @@ import {
   Printer,
   ChevronRight,
   ChevronLeft,
-  FileText,
   Users,
   Table2,
   Eye,
@@ -22,7 +21,6 @@ import {
   MeetingInvitation,
   MinuteSummary,
   MonthlyMinute,
-  PreviousMonthCandidate,
   TopicCategory,
   TopicItem,
   WorkspaceSection,
@@ -30,7 +28,6 @@ import {
 import {
   ARABIC_WEEKDAYS,
   MEETING_WEEK_ORDINALS,
-  buildPreviousMonthCandidates,
   calculateScheduledMeetingDate,
   createEmptyMinute,
   findPreviousMinute,
@@ -52,7 +49,6 @@ import {
   saveAppData,
 } from './utils/storage';
 import { Sidebar } from './components/Sidebar';
-import { InvitationSection } from './components/InvitationSection';
 import { MembersSection } from './components/MembersSection';
 import { TopicsSection } from './components/TopicsSection';
 import { OfficialPrintView } from './components/OfficialPrintView';
@@ -62,10 +58,7 @@ import {
   CenterLoginPage,
   CenterScheduleSelection,
 } from './components/CenterLoginPage';
-import {
-  AnimatedAlertBell,
-  AnimatedStatusCheck,
-} from './components/MedicalIcons';
+import { AnimatedStatusCheck } from './components/MedicalIcons';
 import {
   deleteCenterFromTurso,
   deleteCommitteeFromTurso,
@@ -194,11 +187,9 @@ export default function App() {
   const [selectedCommitteeId, setSelectedCommitteeId] = useState<string>('');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>('2026-12');
 
-  // Invitation is always first
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('invitation');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('members');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [alertAcknowledged, setAlertAcknowledged] = useState(false);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -216,10 +207,6 @@ export default function App() {
     const timer = window.setTimeout(() => setToastMessage(null), 3200);
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
-
-  useEffect(() => {
-    setAlertAcknowledged(false);
-  }, [activeCenterId, selectedCommitteeId, selectedMonthKey]);
 
   // Cleanup pending debounce timers on unmount
   useEffect(() => {
@@ -527,7 +514,7 @@ export default function App() {
     );
   }, [activeCommittee, committeeMinutes, selectedMonthKey]);
 
-  const { minute: previousMinute, isExactPreviousMonth } = useMemo(() => {
+  const { minute: previousMinute } = useMemo(() => {
     if (!activeCommittee || !activeMinute) {
       return { minute: null, isExactPreviousMonth: false };
     }
@@ -537,16 +524,6 @@ export default function App() {
       activeMinute.monthKey,
     );
   }, [centerMinutes, activeCommittee, activeMinute]);
-
-  const previousCandidates: PreviousMonthCandidate[] = useMemo(() => {
-    if (!activeMinute) return [];
-    return buildPreviousMonthCandidates(activeMinute, previousMinute);
-  }, [activeMinute, previousMinute]);
-
-  const pendingPreviousCount = useMemo(
-    () => previousCandidates.filter((c) => c.decision === 'pending').length,
-    [previousCandidates],
-  );
 
   const memberNames = useMemo(
     () =>
@@ -689,7 +666,7 @@ export default function App() {
         setActiveCenterId(centerId);
         setSelectedCommitteeId(committee.id);
         setSelectedMonthKey(minute.monthKey);
-        setActiveSection('invitation');
+        setActiveSection('members');
         showToast(`تم الدخول إلى ${effectiveCenter.name}`);
         return;
       }
@@ -744,7 +721,7 @@ export default function App() {
       setActiveCenterId(centerId);
       setSelectedCommitteeId(firstCommittee.id);
       setSelectedMonthKey(targetMonth);
-      setActiveSection('invitation');
+      setActiveSection('members');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       if (hasScheduleChanged && typeof effectiveCenter.meetingWeekday === 'number') {
         const scheduledPreview = calculateScheduledMeetingDate(
@@ -770,7 +747,7 @@ export default function App() {
   const handleLogoutToCenterLogin = () => {
     setActiveCenterId(null);
     setSelectedCommitteeId('');
-    setActiveSection('invitation');
+    setActiveSection('members');
     setMobileMenuOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -829,7 +806,7 @@ export default function App() {
       setActiveCenterId(newCenter.id);
       setSelectedCommitteeId(committee.id);
       setSelectedMonthKey(minute.monthKey);
-      setActiveSection('invitation');
+      setActiveSection('members');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       showToast(`تم إنشاء المركز «${newCenter.name}» والدخول إليه بنجاح`);
     } else {
@@ -1017,7 +994,7 @@ export default function App() {
     if (activeCenterId === centerId) {
       setActiveCenterId(null);
       setSelectedCommitteeId('');
-      setActiveSection('invitation');
+      setActiveSection('members');
     }
 
     if (storageModeRef.current === 'turso') {
@@ -1077,7 +1054,7 @@ export default function App() {
           )[0];
           setSelectedCommitteeId(committeeId);
           setSelectedMonthKey(latestRemote.monthKey);
-          setActiveSection('invitation');
+          setActiveSection('members');
           return;
         }
       } catch {
@@ -1092,7 +1069,7 @@ export default function App() {
       .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
     if (commMins.length > 0) {
       setSelectedMonthKey(commMins[0].monthKey);
-      setActiveSection('invitation');
+      setActiveSection('members');
     } else {
       const targetCommittee = centerCommittees.find((c) => c.id === committeeId);
       if (targetCommittee) {
@@ -1102,7 +1079,7 @@ export default function App() {
         adjustCenterStatsDelta(activeCenter.id, 0, 1);
         scheduleMinuteSync(fresh, true);
         setSelectedMonthKey(fresh.monthKey);
-        setActiveSection('invitation');
+        setActiveSection('members');
       }
     }
   };
@@ -1152,20 +1129,8 @@ export default function App() {
     scheduleCommitteeSync(newCommittee, initialMinute, true);
     setSelectedCommitteeId(newCommittee.id);
     setSelectedMonthKey(initialMinute.monthKey);
-    setActiveSection('invitation');
+    setActiveSection('members');
     showToast(`تم إنشاء ${name} ضمن ${activeCenter.name} بنجاح`);
-  };
-
-  const handleUpdateCommitteeName = (name: string) => {
-    if (!activeCommittee) return;
-    const updatedCommittee: Committee = { ...activeCommittee, name };
-    setData((prev) => ({
-      ...prev,
-      committees: prev.committees.map((c) =>
-        c.id === updatedCommittee.id ? updatedCommittee : c,
-      ),
-    }));
-    scheduleCommitteeSync(updatedCommittee);
   };
 
   const handleEditCommittee = (
@@ -1364,14 +1329,7 @@ export default function App() {
 
     if (existing) {
       setSelectedMonthKey(targetMonthKey);
-      setActiveSection('invitation');
-      const candidates = buildPreviousMonthCandidates(existing, prevMin);
-      const hasPending = candidates.some((c) => c.decision === 'pending');
-      if (hasPending && prevMin) {
-        showToast(
-          `توجد موضوعات من ${formatMonthKeyArabic(prevMin.monthKey)} جاهزة للتحديد في الدعوة`,
-        );
-      }
+      setActiveSection('members');
       return;
     }
 
@@ -1384,19 +1342,8 @@ export default function App() {
     adjustCenterStatsDelta(activeCenter.id, 0, 1);
     scheduleMinuteSync(freshMinute, true);
     setSelectedMonthKey(targetMonthKey);
-    setActiveSection('invitation');
-
-    const hasPrevTopics =
-      prevMin !== null &&
-      prevMin.currentTopics.length + prevMin.notAccomplishedTopics.length > 0;
-
-    if (hasPrevTopics && prevMin) {
-      showToast(
-        `تم إنشاء دعوة ${formatMeetingNumberArabic(targetMonthKey)} وجلب موضوعات ${formatMonthKeyArabic(prevMin.monthKey)}`,
-      );
-    } else {
-      showToast(`تم إنشاء دعوة ومحضر ${formatMeetingNumberArabic(targetMonthKey)}`);
-    }
+    setActiveSection('members');
+    showToast(`تم إنشاء محضر ${formatMeetingNumberArabic(targetMonthKey)}`);
   };
 
   const handleDeleteMonth = async (minuteId: string) => {
@@ -1467,81 +1414,6 @@ export default function App() {
     showToast('تم حذف المحضر من السجل');
   };
 
-  const handleClassifyCandidate = (
-    candidate: PreviousMonthCandidate,
-    target: 'accomplished' | 'not_accomplished' | 'skipped' | 'pending',
-    overrides?: { recommendations?: string; obstacles?: string },
-  ) => {
-    const src = candidate.sourceTopic;
-
-    updateActiveMinute((minute) => {
-      const cleanedAccomplished = minute.accomplishedTopics.filter(
-        (t) => t.sourceTopicId !== src.id,
-      );
-      const cleanedNotAccomplished = minute.notAccomplishedTopics.filter(
-        (t) => t.sourceTopicId !== src.id,
-      );
-      const cleanedSkipped = minute.skippedPreviousTopicIds.filter((id) => id !== src.id);
-
-      if (target === 'pending') {
-        return {
-          ...minute,
-          accomplishedTopics: cleanedAccomplished,
-          notAccomplishedTopics: cleanedNotAccomplished,
-          skippedPreviousTopicIds: cleanedSkipped,
-        };
-      }
-
-      if (target === 'skipped') {
-        return {
-          ...minute,
-          accomplishedTopics: cleanedAccomplished,
-          notAccomplishedTopics: cleanedNotAccomplished,
-          skippedPreviousTopicIds: [...cleanedSkipped, src.id],
-        };
-      }
-
-      const carriedItem: TopicItem = {
-        id: candidate.mappedTopicId || generateId('top'),
-        topic: src.topic,
-        recommendations:
-          overrides?.recommendations?.trim() || src.recommendations || '—',
-        executionOwner: src.executionOwner || '—',
-        followupOwner: src.followupOwner || '—',
-        timeframe: src.timeframe || 'مستمر',
-        obstacles:
-          overrides?.obstacles?.trim() ||
-          (target === 'accomplished' ? '' : src.obstacles || ''),
-        sourceTopicId: src.id,
-        sourceOrigin: candidate.origin,
-      };
-
-      if (target === 'accomplished') {
-        return {
-          ...minute,
-          accomplishedTopics: [...cleanedAccomplished, carriedItem],
-          notAccomplishedTopics: cleanedNotAccomplished,
-          skippedPreviousTopicIds: cleanedSkipped,
-        };
-      }
-
-      return {
-        ...minute,
-        accomplishedTopics: cleanedAccomplished,
-        notAccomplishedTopics: [...cleanedNotAccomplished, carriedItem],
-        skippedPreviousTopicIds: cleanedSkipped,
-      };
-    });
-
-    if (target === 'accomplished') {
-      showToast('تمت الإضافة إلى «ما تم إنجازه من الاجتماع السابق» في الدعوة والجدول');
-    } else if (target === 'not_accomplished') {
-      showToast('تمت الإضافة إلى «ما لم يتم إنجازه من الاجتماع السابق» في الدعوة والجدول');
-    } else if (target === 'pending') {
-      showToast('تم إلغاء التحديد وإعادة البند لقائمة المراجعة');
-    }
-  };
-
   const handleChangeInvitation = (updated: MeetingInvitation) => {
     updateActiveMinute((m) => ({ ...m, invitation: updated }));
   };
@@ -1570,94 +1442,49 @@ export default function App() {
     return 'currentTopics' as const;
   };
 
-  const handleAddTopic = (category: TopicCategory, item: TopicItem) => {
-    const key = getListKey(category);
+  const handleAddTopic = (item: TopicItem) => {
     updateActiveMinute((m) => ({
       ...m,
-      [key]: [...m[key], item],
+      currentTopics: [...m.currentTopics, item],
     }));
-    showToast('تمت إضافة البند إلى المحضر');
+    showToast('تمت إضافة الموضوع إلى المحضر');
   };
 
-  const handleQuickAddCurrentTopic = (topicTitle: string) => {
-    const item: TopicItem = {
+  const handleUpdateTopic = (item: TopicItem) => {
+    updateActiveMinute((m) => ({
+      ...m,
+      currentTopics: m.currentTopics.map((existing) =>
+        existing.id === item.id ? item : existing,
+      ),
+    }));
+    showToast('تم حفظ تعديلات الموضوع');
+  };
+
+  const handleDeleteTopic = (topicId: string) => {
+    updateActiveMinute((m) => ({
+      ...m,
+      currentTopics: m.currentTopics.filter((existing) => existing.id !== topicId),
+    }));
+    showToast('تم حذف الموضوع من المحضر');
+  };
+
+  const handleImportTopicsFromPrevious = () => {
+    if (!previousMinute) return;
+    const prevPool =
+      previousMinute.currentTopics.length > 0
+        ? previousMinute.currentTopics
+        : [...previousMinute.notAccomplishedTopics, ...previousMinute.accomplishedTopics];
+    if (prevPool.length === 0) return;
+    const cloned: TopicItem[] = prevPool.map((t) => ({
+      ...t,
       id: generateId('top'),
-      topic: topicTitle,
-      recommendations: '—',
-      executionOwner: '—',
-      followupOwner: '—',
-      timeframe: 'مستمر',
-      obstacles: '',
-    };
-    handleAddTopic('current', item);
-  };
-
-  const handleChangeMonthlyRecommendations = (items: string[]) => {
-    updateActiveMinute((m) => ({ ...m, monthlyRecommendations: items }));
-  };
-
-  const handleExtractRecommendations = () => {
-    if (!activeMinute) return;
-    const extracted = [
-      ...activeMinute.currentTopics,
-      ...activeMinute.notAccomplishedTopics,
-    ]
-      .map((t) => t.recommendations.trim())
-      .filter((r) => r.length > 0 && r !== '—');
-
-    const unique = Array.from(new Set(extracted));
-    if (unique.length === 0) {
-      showToast('لا توجد إجراءات مسجلة لاستخلاص التوصيات منها بعد');
-      return;
-    }
-    updateActiveMinute((m) => ({ ...m, monthlyRecommendations: unique }));
-    showToast(`تم استخلاص ${unique.length} توصية إلى قائمة توصيات الاجتماع الشهري`);
-  };
-
-  const handleUpdateTopic = (category: TopicCategory, item: TopicItem) => {
-    const key = getListKey(category);
+    }));
     updateActiveMinute((m) => ({
       ...m,
-      [key]: m[key].map((existing) => (existing.id === item.id ? item : existing)),
+      currentTopics: [...m.currentTopics, ...cloned],
     }));
-    showToast('تم حفظ تعديلات البند');
-  };
-
-  const handleDeleteTopic = (category: TopicCategory, topicId: string) => {
-    const key = getListKey(category);
-    updateActiveMinute((m) => ({
-      ...m,
-      [key]: m[key].filter((existing) => existing.id !== topicId),
-    }));
-    showToast('تم حذف البند من الجدول');
-  };
-
-  const handleMoveBetweenPreviousStatus = (
-    fromCategory: 'accomplished' | 'not_accomplished',
-    topicId: string,
-  ) => {
-    updateActiveMinute((m) => {
-      if (fromCategory === 'accomplished') {
-        const item = m.accomplishedTopics.find((t) => t.id === topicId);
-        if (!item) return m;
-        return {
-          ...m,
-          accomplishedTopics: m.accomplishedTopics.filter((t) => t.id !== topicId),
-          notAccomplishedTopics: [...m.notAccomplishedTopics, item],
-        };
-      }
-      const item = m.notAccomplishedTopics.find((t) => t.id === topicId);
-      if (!item) return m;
-      return {
-        ...m,
-        notAccomplishedTopics: m.notAccomplishedTopics.filter((t) => t.id !== topicId),
-        accomplishedTopics: [...m.accomplishedTopics, item],
-      };
-    });
     showToast(
-      fromCategory === 'accomplished'
-        ? 'تم نقل البند إلى «ما لم يتم إنجازه»'
-        : 'تم نقل البند إلى «ما تم إنجازه»',
+      `تم استيراد ${cloned.length} موضوعات من محضر ${formatMonthKeyArabic(previousMinute.monthKey)}`,
     );
   };
 
@@ -1701,7 +1528,7 @@ export default function App() {
               .sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0]
           : undefined;
         if (firstMin) setSelectedMonthKey(firstMin.monthKey);
-        setActiveSection('invitation');
+        setActiveSection('members');
 
         if (storageModeRef.current === 'turso') {
           void restoreBackupToTurso(
@@ -1719,16 +1546,6 @@ export default function App() {
       }
     };
     reader.readAsText(file, 'utf-8');
-  };
-
-  const handleAlertBellClick = () => {
-    setAlertAcknowledged(true);
-    setActiveSection('invitation');
-    window.setTimeout(() => {
-      document
-        .getElementById('previous-month-review')
-        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 60);
   };
 
   const handleOpenArchivedMinute = (
@@ -1912,13 +1729,13 @@ export default function App() {
   }
 
   const currentMonthLabel = formatMonthKeyArabic(activeMinute.monthKey);
-  const previousMonthLabel = previousMinute
-    ? formatMonthKeyArabic(previousMinute.monthKey)
-    : null;
-  const totalTopicsCount =
-    activeMinute.accomplishedTopics.length +
-    activeMinute.notAccomplishedTopics.length +
-    activeMinute.currentTopics.length;
+  const activeTopicsCount = activeMinute.currentTopics.length;
+  const previousHasTopics =
+    previousMinute !== null &&
+    previousMinute.currentTopics.length +
+      previousMinute.notAccomplishedTopics.length +
+      previousMinute.accomplishedTopics.length >
+      0;
 
   const activeCommitteeSettings = buildDefaultCommitteeSettings(
     activeCommittee,
@@ -1935,54 +1752,45 @@ export default function App() {
     label: string;
     mobileLabel: string;
     count?: number;
-    highlightPending?: boolean;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     {
-      id: 'invitation',
-      label: '١. الدعوة',
-      mobileLabel: 'الدعوة',
-      count: pendingPreviousCount > 0 ? pendingPreviousCount : undefined,
-      highlightPending: pendingPreviousCount > 0,
-      icon: FileText,
-    },
-    {
       id: 'members',
-      label: '٢. أعضاء اللجنة',
+      label: '١. الاجتماع والأعضاء',
       mobileLabel: 'الأعضاء',
       count: activeMinute.members.length,
       icon: Users,
     },
     {
       id: 'topics',
-      label: '٣. جداول الموضوعات',
+      label: '٢. الموضوعات والمؤشرات',
       mobileLabel: 'الموضوعات',
-      count: totalTopicsCount,
+      count: activeTopicsCount,
       icon: Table2,
     },
     {
       id: 'print_preview',
-      label: '٤. المعاينة الرسمية',
+      label: '٣. المعاينة والطباعة',
       mobileLabel: 'المعاينة',
       icon: Eye,
     },
     {
       id: 'archive',
-      label: '٥. الأرشيف',
+      label: '٤. الأرشيف',
       mobileLabel: 'الأرشيف',
       count: activeCenterArchiveCount,
       icon: Archive,
     },
     {
       id: 'settings',
-      label: '٦. الإعدادات',
+      label: '٥. الإعدادات',
       mobileLabel: 'الإعدادات',
       icon: Settings,
     },
   ];
 
   return (
-    <div className="min-h-screen flex bg-[#F8FAFC] text-slate-900">
+    <div className="print-app-shell min-h-screen flex bg-[#F8FAFC] text-slate-900">
       <Sidebar
         centers={data.centers}
         activeCenter={activeCenter}
@@ -2005,7 +1813,7 @@ export default function App() {
         onImportBackup={handleImportBackup}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="print-app-content flex-1 min-w-0 flex flex-col">
         {/* Sticky Clinical Glassmorphism Top Bar */}
         <header className="no-print glass-header sticky top-0 z-30 border-b border-[#E2E8F0] px-3 sm:px-6 lg:px-8 h-14 lg:h-16 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
@@ -2043,18 +1851,6 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {/* Purposeful Animated Alert Bell */}
-            <AnimatedAlertBell
-              count={pendingPreviousCount}
-              acknowledged={alertAcknowledged}
-              onClick={handleAlertBellClick}
-              title={
-                pendingPreviousCount > 0 && previousMonthLabel
-                  ? `يوجد ${pendingPreviousCount} موضوع من ${previousMonthLabel} بانتظار التحديد`
-                  : 'لا توجد موضوعات سابقة بانتظار المراجعة'
-              }
-            />
-
             <button
               type="button"
               onClick={handleLogoutToCenterLogin}
@@ -2157,9 +1953,7 @@ export default function App() {
                         className={`font-metric text-[11px] px-1.5 py-0.5 rounded-full ${
                           isActive
                             ? 'bg-white/20 text-white'
-                            : tab.highlightPending
-                              ? 'bg-[#FEF3C7] text-[#B45309] font-bold'
-                              : 'bg-[#F1F5F9] text-slate-600'
+                            : 'bg-[#F1F5F9] text-slate-600'
                         }`}
                       >
                         {tab.count}
@@ -2172,28 +1966,16 @@ export default function App() {
           </div>
         </div>
 
-        <main className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-5 lg:py-6 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto space-y-4 sm:space-y-5">
-          {activeSection === 'invitation' && (
-            <InvitationSection
-              committee={activeCommittee}
-              minute={activeMinute}
-              previousMinute={previousMinute}
-              isExactPreviousMonth={isExactPreviousMonth}
-              previousCandidates={previousCandidates}
-              onChangeInvitation={handleChangeInvitation}
-              onClassifyCandidate={handleClassifyCandidate}
-              onQuickAddCurrentTopic={handleQuickAddCurrentTopic}
-              onSelectMonth={(mk) => void handleSelectMonth(mk)}
-            />
-          )}
-
+        <main className="print-app-main flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-5 lg:py-6 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto space-y-4 sm:space-y-5">
           {activeSection === 'members' && (
             <MembersSection
-              members={activeMinute.members}
+              committee={activeCommittee}
+              minute={activeMinute}
               previousMonthKey={previousMinute?.monthKey ?? null}
               hasPreviousMembers={
                 previousMinute !== null && previousMinute.members.length > 0
               }
+              onChangeInvitation={handleChangeInvitation}
               onChangeMembers={handleChangeMembers}
               onImportFromPreviousMonth={handleImportMembersFromPrevious}
             />
@@ -2201,25 +1983,26 @@ export default function App() {
 
           {activeSection === 'topics' && (
             <TopicsSection
-              accomplishedTopics={activeMinute.accomplishedTopics}
-              notAccomplishedTopics={activeMinute.notAccomplishedTopics}
-              currentTopics={activeMinute.currentTopics}
-              monthlyRecommendations={activeMinute.monthlyRecommendations ?? []}
+              topics={activeMinute.currentTopics}
+              performanceIndicators={activeMinute.performanceIndicators ?? []}
               memberNames={memberNames}
+              previousMonthKey={previousMinute?.monthKey ?? null}
+              hasPreviousTopics={previousHasTopics}
               onAddTopic={handleAddTopic}
               onUpdateTopic={handleUpdateTopic}
               onDeleteTopic={handleDeleteTopic}
-              onMoveBetweenPreviousStatus={handleMoveBetweenPreviousStatus}
-              onChangeMonthlyRecommendations={handleChangeMonthlyRecommendations}
-              onExtractRecommendations={handleExtractRecommendations}
+              onImportTopicsFromPrevious={handleImportTopicsFromPrevious}
+              onChangePerformanceIndicators={(items) =>
+                updateActiveMinute((m) => ({ ...m, performanceIndicators: items }))
+              }
             />
           )}
 
           {activeSection === 'print_preview' && (
             <OfficialPrintView
+              centerName={activeCenter.name}
               committee={activeCommittee}
               minute={activeMinute}
-              previousMonthKey={previousMinute?.monthKey}
               onExportCsv={() => {
                 exportMinuteTopicsCsv(activeMinute, activeCommittee.name);
                 showToast('تم تصدير جداول المحضر بصيغة CSV');
@@ -2249,10 +2032,8 @@ export default function App() {
           {activeSection === 'settings' && (
             <SettingsSection
               committee={activeCommittee}
-              monthKey={activeMinute.monthKey}
               settings={activeCommitteeSettings}
               memberNames={memberNames}
-              onChangeCommitteeName={handleUpdateCommitteeName}
               onChangeSettings={handleUpdateCommitteeSettings}
               onApplyNamesToCurrentMinute={handleApplySettingsNamesToCurrentMinute}
             />
@@ -2265,7 +2046,7 @@ export default function App() {
         aria-label="التنقل السريع للهاتف"
         className="no-print lg:hidden fixed bottom-0 inset-x-0 z-40 glass-header border-t border-[#E2E8F0] pb-safe shadow-[0_-2px_10px_rgba(15,23,42,0.05)]"
       >
-        <div className="grid grid-cols-6 h-16 max-w-lg mx-auto px-0.5">
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto px-0.5">
           {navTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeSection === tab.id;
@@ -2290,11 +2071,6 @@ export default function App() {
                 )}
                 <span className="relative inline-flex items-center justify-center">
                   <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
-                  {tab.highlightPending && typeof tab.count === 'number' && (
-                    <span className="font-metric absolute -top-1.5 -left-2.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#F59E0B] text-white text-[9px] font-bold flex items-center justify-center leading-none">
-                      {tab.count}
-                    </span>
-                  )}
                 </span>
                 <span className="text-[9.5px] font-semibold leading-none whitespace-nowrap">
                   {tab.mobileLabel}

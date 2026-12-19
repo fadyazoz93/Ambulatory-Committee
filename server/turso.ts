@@ -447,6 +447,9 @@ function mapMinuteRow(row: Record<string, unknown>): MonthlyMinute | null {
       ? payload.notAccomplishedTopics
       : [],
     currentTopics: Array.isArray(payload.currentTopics) ? payload.currentTopics : [],
+    performanceIndicators: Array.isArray(payload.performanceIndicators)
+      ? payload.performanceIndicators
+      : [],
     monthlyRecommendations: Array.isArray(payload.monthlyRecommendations)
       ? payload.monthlyRecommendations
       : [],
@@ -520,6 +523,7 @@ function buildMinuteUpsertStatement(
     accomplishedTopics: minute.accomplishedTopics,
     notAccomplishedTopics: minute.notAccomplishedTopics,
     currentTopics: minute.currentTopics,
+    performanceIndicators: minute.performanceIndicators ?? [],
     monthlyRecommendations: minute.monthlyRecommendations ?? [],
     skippedPreviousTopicIds: minute.skippedPreviousTopicIds ?? [],
   });

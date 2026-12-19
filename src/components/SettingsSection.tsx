@@ -7,23 +7,14 @@ import {
   FileSignature,
   LayoutTemplate,
   Info,
-  Heading,
-  RotateCcw,
 } from 'lucide-react';
 import { Committee, CommitteeSettings } from '../types/minutes';
 import { DriveImage, extractGoogleDriveFileId } from '../utils/driveImage';
-import {
-  formatMonthYearPlain,
-  getMonthNumberPlain,
-} from '../utils/months';
-import { resolvePageTitleTemplate } from '../utils/storage';
 
 interface SettingsSectionProps {
   committee: Committee;
-  monthKey: string;
   settings: CommitteeSettings;
   memberNames: string[];
-  onChangeCommitteeName: (name: string) => void;
   onChangeSettings: (updated: CommitteeSettings) => void;
   onApplyNamesToCurrentMinute: () => void;
 }
@@ -109,10 +100,8 @@ const DriveUrlField: React.FC<DriveUrlFieldProps> = ({
 
 export const SettingsSection: React.FC<SettingsSectionProps> = ({
   committee,
-  monthKey,
   settings,
   memberNames,
-  onChangeCommitteeName,
   onChangeSettings,
   onApplyNamesToCurrentMinute,
 }) => {
@@ -126,40 +115,13 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
     });
   };
 
-  const handleResetDefaultTitles = () => {
-    const cleanName = committee.name.trim() || 'اللجنة';
-    onChangeSettings({
-      ...settings,
-      agendaPageTitle: `جدول أعمال ${cleanName}`,
-      attendancePageTitle: `حضور اجتماع ${cleanName}`,
-      meetingPageTitle: `اجتماع ${cleanName} رقم ({رقم_الاجتماع}) لشهر {الشهر}`,
-      followupPageTitle: '',
-      recommendationsHeading: 'توصيات الاجتماع الشهري',
-    });
-  };
-
-  const previewTitleParams = {
-    meetingNumberPlain: getMonthNumberPlain(monthKey),
-    monthYearPlain: formatMonthYearPlain(monthKey),
-  };
-
-  const previewAgendaBanner = resolvePageTitleTemplate(
-    settings.agendaPageTitle.trim() || `جدول أعمال ${committee.name}`,
-    previewTitleParams,
-  );
-  const previewMeetingBanner = resolvePageTitleTemplate(
-    settings.meetingPageTitle.trim() ||
-      `اجتماع ${committee.name} رقم ({رقم_الاجتماع}) لشهر {الشهر}`,
-    previewTitleParams,
-  );
-
   const hasRightLogo = settings.rightLogoUrl.trim().length > 0;
   const hasLeftLogo = settings.leftLogoUrl.trim().length > 0;
 
   return (
     <section
       className="space-y-4 sm:space-y-5"
-      aria-label="إعدادات الترويسة والشعارات والعناوين والتوقيعات"
+      aria-label="إعدادات الترويسة والشعارات والتوقيعات"
     >
       {/* Section Header */}
       <div className="bento-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -168,7 +130,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
             إعدادات الترويسة والشعارات والتوقيعات — {committee.name}
           </h2>
           <p className="mt-1 text-xs text-slate-600">
-            تُحفظ التعديلات تلقائياً وتنعكس مباشرة على جميع صفحات الطباعة لهذه اللجنة.
+            تُحفظ التعديلات تلقائياً وتنعكس مباشرة على صفحة المحضر الرسمي والطباعة.
           </p>
         </div>
 
@@ -182,289 +144,137 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
         </button>
       </div>
 
-      {/* Live Preview of Header & Signatures */}
+      {/* Live Preview matching the Single-Page Word Frame */}
       <div className="bento-card p-5 sm:p-6 space-y-3.5">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
             <LayoutTemplate className="w-4 h-4 text-[#0D9488]" aria-hidden="true" />
-            <span>معاينة حية للترويسة والتوقيعات كما ستظهر في الطباعة</span>
+            <span>معاينة حية للترويسة والتوقيعات كما ستظهر في المحضر</span>
           </h3>
         </div>
 
-        <div className="bg-white border-2 border-[#0D9488] border-t-[6px] border-t-[#0F766E] rounded-2xl p-4 sm:p-6 space-y-5 sm:space-y-6">
-          {/* Header Preview */}
-          <div className="grid grid-cols-[minmax(56px,auto)_1fr_minmax(56px,auto)] sm:grid-cols-[minmax(80px,auto)_1fr_minmax(80px,auto)] items-center gap-2.5 sm:gap-4 pb-3 border-b-2 border-[#CCFBF1] min-h-[64px]">
-            <div className="flex justify-start shrink-0">
-              {hasRightLogo ? (
-                <DriveImage
-                  url={settings.rightLogoUrl}
-                  alt="الشعار الأيمن"
-                  className="h-12 sm:h-16 w-auto max-w-[85px] sm:max-w-[115px] object-contain"
-                  showErrorHint
-                />
-              ) : (
-                <div className="h-12 w-14 sm:h-14 sm:w-20 border border-dashed border-[#99F6E4] bg-[#F0FDFA]/50 rounded-lg flex flex-col items-center justify-center text-[9px] sm:text-[10px] text-[#0F766E]/70">
-                  <ImageIcon className="w-3.5 h-3.5 mb-0.5" aria-hidden="true" />
-                  <span>لوجو يمين</span>
-                </div>
-              )}
-            </div>
-
-            <div className="min-w-0 text-center space-y-1">
-              <div className="whitespace-pre-line text-[11px] sm:text-sm font-bold text-[#0F172A] leading-5">
-                {settings.headerLines.trim() ||
-                  'أدخل نص الترويسة (Header) ليظهر هنا أعلى كل صفحة'}
-              </div>
-              {committee.name.trim() &&
-                !settings.headerLines.trim().includes(committee.name.trim()) && (
-                  <div className="text-[11px] sm:text-sm font-bold text-[#0F766E] leading-5">
-                    {committee.name.trim()}
+        <div className="bg-white border-[1.5px] border-[#00A8E8] p-[3px]">
+          <div className="border-[1.5px] border-[#00A8E8] p-4 sm:p-6 space-y-5">
+            {/* Header Preview */}
+            <div className="grid grid-cols-[minmax(56px,auto)_1fr_minmax(56px,auto)] sm:grid-cols-[minmax(80px,auto)_1fr_minmax(80px,auto)] items-center gap-2.5 sm:gap-4 min-h-[52px]">
+              <div className="flex justify-start shrink-0">
+                {hasRightLogo ? (
+                  <DriveImage
+                    url={settings.rightLogoUrl}
+                    alt="الشعار الأيمن"
+                    className="h-11 sm:h-12 w-auto max-w-[90px] object-contain"
+                    showErrorHint
+                  />
+                ) : (
+                  <div className="h-10 w-14 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
+                    <ImageIcon className="w-3 h-3 mb-0.5" aria-hidden="true" />
+                    <span>لوجو</span>
                   </div>
                 )}
-            </div>
-
-            <div className="flex justify-end shrink-0">
-              {hasLeftLogo ? (
-                <DriveImage
-                  url={settings.leftLogoUrl}
-                  alt="الشعار الأيسر"
-                  className="h-12 sm:h-16 w-auto max-w-[85px] sm:max-w-[115px] object-contain"
-                  showErrorHint
-                />
-              ) : (
-                <div className="h-12 w-14 sm:h-14 sm:w-20 border border-dashed border-[#99F6E4] bg-[#F0FDFA]/50 rounded-lg flex flex-col items-center justify-center text-[9px] sm:text-[10px] text-[#0F766E]/70">
-                  <ImageIcon className="w-3.5 h-3.5 mb-0.5" aria-hidden="true" />
-                  <span>لوجو يسار</span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Live Banner Preview */}
-          <div className="bg-[#0F766E] text-white py-2.5 px-5 rounded-lg text-center">
-            <div className="text-base font-bold">{previewAgendaBanner}</div>
-          </div>
-
-          {/* Signatures Preview Strip */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-2 border-t border-[#E2E8F0] text-center">
-            <div className="space-y-1.5 pb-2 sm:pb-0 sm:border-l sm:border-[#E2E8F0] sm:pl-4">
-              <div className="text-[11px] font-medium text-slate-500">الصفحة الأولى</div>
-              <div className="text-sm font-bold text-[#0F766E]">
-                {settings.chairpersonTitle || 'رئيس اللجنة'}
               </div>
-              {settings.chairpersonSignatureUrl.trim() ? (
-                <div className="py-1 flex justify-center">
+
+              <div className="min-w-0 text-center space-y-0.5">
+                <div className="whitespace-pre-line text-xs font-bold text-slate-500 leading-4">
+                  {settings.headerLines.trim() ||
+                    'أدخل نص الترويسة (Header) ليظهر هنا أعلى المحضر'}
+                </div>
+                <div className="pt-1 text-sm font-bold text-black">
+                  {committee.name}
+                </div>
+              </div>
+
+              <div className="flex justify-end shrink-0">
+                {hasLeftLogo ? (
                   <DriveImage
-                    url={settings.chairpersonSignatureUrl}
-                    alt="توقيع رئيس اللجنة"
-                    className="h-11 max-w-[150px] object-contain"
+                    url={settings.leftLogoUrl}
+                    alt="الشعار الأيسر"
+                    className="h-11 sm:h-12 w-auto max-w-[90px] object-contain"
                     showErrorHint
                   />
-                </div>
-              ) : settings.chairpersonSignatureText.trim() ? (
-                <div className="py-1 text-sm font-semibold italic text-slate-700">
-                  {settings.chairpersonSignatureText}
-                </div>
-              ) : (
-                <div className="py-2 text-[11px] text-slate-400">مساحة التوقيع</div>
-              )}
-              {settings.chairpersonName && (
-                <div className="text-xs font-semibold text-slate-700">
-                  {settings.chairpersonName}
-                </div>
-              )}
+                ) : (
+                  <div className="h-10 w-14 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
+                    <ImageIcon className="w-3 h-3 mb-0.5" aria-hidden="true" />
+                    <span>لوجو</span>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="space-y-1.5 pb-2 sm:pb-0 sm:border-l sm:border-[#E2E8F0] sm:pl-4">
-              <div className="text-[11px] font-medium text-slate-500">تذييل الصفحة الأخيرة</div>
-              <div className="text-sm font-bold text-[#0F766E]">
-                {settings.secretaryTitle || 'مقرر اللجنة'}
+            {/* 2 Closing Signatures Preview (Right: Secretary, Left: يعتمد + Approver) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-4 border-t border-slate-200 text-center text-black">
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-slate-400">
+                  أسفل المحضر (يمين)
+                </div>
+                <div className="text-sm font-bold">
+                  {settings.secretaryTitle || 'مقرر اللجنة'}
+                </div>
+                {settings.secretarySignatureUrl.trim() ? (
+                  <div className="py-1 flex justify-center">
+                    <DriveImage
+                      url={settings.secretarySignatureUrl}
+                      alt="توقيع مقرر اللجنة"
+                      className="h-10 max-w-[140px] object-contain"
+                      showErrorHint
+                    />
+                  </div>
+                ) : settings.secretarySignatureText.trim() ? (
+                  <div className="py-1 text-xs font-semibold italic text-slate-700">
+                    {settings.secretarySignatureText}
+                  </div>
+                ) : null}
+                {settings.secretaryName && (
+                  <div className="text-sm font-bold">{settings.secretaryName}</div>
+                )}
               </div>
-              {settings.secretarySignatureUrl.trim() ? (
-                <div className="py-1 flex justify-center">
-                  <DriveImage
-                    url={settings.secretarySignatureUrl}
-                    alt="توقيع مقرر اللجنة"
-                    className="h-11 max-w-[150px] object-contain"
-                    showErrorHint
-                  />
-                </div>
-              ) : settings.secretarySignatureText.trim() ? (
-                <div className="py-1 text-sm font-semibold italic text-slate-700">
-                  {settings.secretarySignatureText}
-                </div>
-              ) : (
-                <div className="py-2 text-[11px] text-slate-400">مساحة التوقيع</div>
-              )}
-              {settings.secretaryName && (
-                <div className="text-xs font-semibold text-slate-700">
-                  {settings.secretaryName}
-                </div>
-              )}
-            </div>
 
-            <div className="space-y-1">
-              <div className="text-[11px] font-medium text-slate-500">تذييل الصفحة الأخيرة</div>
-              <div className="text-xs font-bold text-slate-500">يُعتمد</div>
-              <div className="text-sm font-bold text-[#0F766E]">
-                {settings.approverTitle || 'مدير عام المستشفى'}
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-slate-400">
+                  أسفل المحضر (يسار)
+                </div>
+                <div className="text-sm font-bold">يعتمد</div>
+                <div className="text-sm font-bold">
+                  {settings.approverTitle || 'مدير المركز'}
+                </div>
+                {settings.approverSignatureUrl.trim() ? (
+                  <div className="py-1 flex justify-center">
+                    <DriveImage
+                      url={settings.approverSignatureUrl}
+                      alt="توقيع جهة الاعتماد"
+                      className="h-10 max-w-[140px] object-contain"
+                      showErrorHint
+                    />
+                  </div>
+                ) : settings.approverSignatureText.trim() ? (
+                  <div className="py-1 text-xs font-semibold italic text-slate-700">
+                    {settings.approverSignatureText}
+                  </div>
+                ) : null}
+                {settings.approverName && (
+                  <div className="text-sm font-bold">{settings.approverName}</div>
+                )}
               </div>
-              {settings.approverSignatureUrl.trim() ? (
-                <div className="py-1 flex justify-center">
-                  <DriveImage
-                    url={settings.approverSignatureUrl}
-                    alt="توقيع جهة الاعتماد"
-                    className="h-11 max-w-[150px] object-contain"
-                    showErrorHint
-                  />
-                </div>
-              ) : settings.approverSignatureText.trim() ? (
-                <div className="py-1 text-sm font-semibold italic text-slate-700">
-                  {settings.approverSignatureText}
-                </div>
-              ) : (
-                <div className="py-2 text-[11px] text-slate-400">مساحة التوقيع</div>
-              )}
-              {settings.approverName && (
-                <div className="text-xs font-semibold text-slate-700">
-                  {settings.approverName}
-                </div>
-              )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Block 1: Committee Name & Page Titles */}
-      <div className="bento-card p-5 sm:p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#E2E8F0] pb-3.5">
-          <div>
-            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Heading className="w-4 h-4 text-[#0D9488]" aria-hidden="true" />
-              <span>١. اسم اللجنة وعناوين صفحات المحضر</span>
-            </h3>
-            <p className="mt-1 text-xs text-slate-500">
-              عدّل عنوان الصفحة الأولى (جدول الأعمال) وعناوين الصفحات الأخرى كما تريد ظهورها في المحضر والطباعة.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleResetDefaultTitles}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#0D9488] self-start sm:self-auto whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-          >
-            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>استعادة العناوين باسم اللجنة</span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
-          <div className="space-y-1.5">
-            <label htmlFor="committee-name-input" className="block text-xs font-semibold text-slate-700">
-              اسم اللجنة
-            </label>
-            <input
-              id="committee-name-input"
-              type="text"
-              value={committee.name}
-              onChange={(e) => onChangeCommitteeName(e.target.value)}
-              placeholder="مثال: لجنة الجودة والتطوير المؤسسي"
-              className="w-full px-3.5 py-2 text-sm font-semibold text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="agenda-page-title" className="block text-xs font-semibold text-slate-700">
-              عنوان الصفحة الأولى (جدول الأعمال / الدعوة)
-            </label>
-            <input
-              id="agenda-page-title"
-              type="text"
-              value={settings.agendaPageTitle}
-              onChange={(e) => updateField('agendaPageTitle', e.target.value)}
-              placeholder={`جدول أعمال ${committee.name}`}
-              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="attendance-page-title" className="block text-xs font-semibold text-slate-700">
-              عنوان الصفحة الثانية (كشف الحضور والتوقيع)
-            </label>
-            <input
-              id="attendance-page-title"
-              type="text"
-              value={settings.attendancePageTitle}
-              onChange={(e) => updateField('attendancePageTitle', e.target.value)}
-              placeholder={`حضور اجتماع ${committee.name}`}
-              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="meeting-page-title" className="block text-xs font-semibold text-slate-700">
-              عنوان الصفحة الثالثة (محضر الاجتماع)
-            </label>
-            <input
-              id="meeting-page-title"
-              type="text"
-              value={settings.meetingPageTitle}
-              onChange={(e) => updateField('meetingPageTitle', e.target.value)}
-              placeholder={`اجتماع ${committee.name} رقم ({رقم_الاجتماع}) لشهر {الشهر}`}
-              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-            <p className="text-[11px] text-slate-500">
-              النتيجة للشهر الحالي: <span className="font-semibold text-slate-700">{previewMeetingBanner}</span>
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="followup-page-title" className="block text-xs font-semibold text-slate-700">
-              عنوان الصفحة الرابعة — المتابعة والتوصيات (اختياري)
-            </label>
-            <input
-              id="followup-page-title"
-              type="text"
-              value={settings.followupPageTitle}
-              onChange={(e) => updateField('followupPageTitle', e.target.value)}
-              placeholder="اتركه فارغاً لعدم إظهار شريط عنوان أعلى الصفحة الرابعة"
-              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="recs-heading-title" className="block text-xs font-semibold text-slate-700">
-              عنوان قسم التوصيات الختامية (الصفحة الرابعة)
-            </label>
-            <input
-              id="recs-heading-title"
-              type="text"
-              value={settings.recommendationsHeading}
-              onChange={(e) => updateField('recommendationsHeading', e.target.value)}
-              placeholder="توصيات الاجتماع الشهري"
-              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-          </div>
-        </div>
-
-        <p className="text-[11px] text-slate-500">
-          يمكنك استخدام الرمزين <code className="font-metric px-1.5 py-0.5 bg-[#F1F5F9] rounded text-slate-800">{'{رقم_الاجتماع}'}</code> و{' '}
-          <code className="font-metric px-1.5 py-0.5 bg-[#F1F5F9] rounded text-slate-800">{'{الشهر}'}</code> في أي عنوان ليتم استبدالهما تلقائياً برقم وشهر الاجتماع المختار.
-        </p>
-      </div>
-
-      {/* Block 2: Header Text & Google Drive Logos */}
+      {/* Block 1: Header Text & Google Drive Logos */}
       <div className="bento-card p-5 sm:p-6 space-y-5">
         <div className="border-b border-[#E2E8F0] pb-3.5">
           <h3 className="text-base font-bold text-slate-900">
-            ٢. الترويسة (Header) والشعارات من جوجل درايف
+            ١. الترويسة (Header) والشعارات من جوجل درايف
           </h3>
           <p className="mt-1 text-xs text-slate-500">
-            تظهر الترويسة والشعارات أعلى كل صفحة من صفحات المحضر الرسمي.
+            تظهر الترويسة والشعار أعلى صفحة المحضر الرسمي.
           </p>
         </div>
 
         <div className="space-y-2">
-          <label htmlFor="header-lines-input" className="block text-xs font-semibold text-slate-700">
+          <label
+            htmlFor="header-lines-input"
+            className="block text-xs font-semibold text-slate-700"
+          >
             نص الترويسة (سطر لكل بند)
           </label>
           <textarea
@@ -472,7 +282,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
             rows={3}
             value={settings.headerLines}
             onChange={(e) => updateField('headerLines', e.target.value)}
-            placeholder={'جامعة المنيا\nمستشفيات جامعة المنيا\nمستشفى المنيا الجامعي للعيون'}
+            placeholder={'مركز النيل الدولي\nللعيون'}
             className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488] leading-6"
           />
         </div>
@@ -500,21 +310,23 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
         <div className="flex items-start gap-2.5 p-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl text-xs text-slate-700 leading-5">
           <Info className="w-4 h-4 text-[#0284C7] shrink-0 mt-0.5" aria-hidden="true" />
           <div>
-            <span className="font-semibold text-slate-900">طريقة نسخ الرابط من جوجل درايف: </span>
+            <span className="font-semibold text-slate-900">
+              طريقة نسخ الرابط من جوجل درايف:{' '}
+            </span>
             افتح الصورة في Google Drive ← اضغط «مشاركة» (Share) ← غيّر صلاحية الوصول العام إلى «أي شخص لديه الرابط» (عارض / Viewer) ← اضغط «نسخ الرابط» ثم الصقه مباشرة هنا.
           </div>
         </div>
       </div>
 
-      {/* Block 3: Chairperson, Secretary & Approver Signatures */}
+      {/* Block 2: Secretary & Approver Signatures (exact 2 signatures in the uploaded Word image) */}
       <div className="bento-card p-5 sm:p-6 space-y-5">
         <div className="border-b border-[#E2E8F0] pb-3.5">
           <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <FileSignature className="w-4 h-4 text-[#0D9488]" aria-hidden="true" />
-            <span>٣. رئيس اللجنة ومقرر اللجنة وجهة الاعتماد وتوقيعاتهم</span>
+            <span>٢. توقيع مقرر / مشرف اللجنة وجهة الاعتماد (يعتمد)</span>
           </h3>
           <p className="mt-1 text-xs text-slate-500">
-            يمكنك إدخال الاسم والمسمى مع إضافة صورة التوقيع من رابط جوجل درايف أو كتابة توقيع نصي بديل.
+            يظهر التوقيعان في أسفل المحضر الرسمي (مقرر / مشرف اللجنة يميناً، ويعتمد مدير المركز يساراً).
           </p>
         </div>
 
@@ -524,77 +336,21 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
           ))}
         </datalist>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Chairperson */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Secretary */}
           <div className="space-y-4 lg:border-l lg:border-[#E2E8F0] lg:pl-6">
             <div>
-              <h4 className="text-sm font-bold text-slate-900">رئيس اللجنة</h4>
-              <p className="text-[11px] text-slate-500 mt-0.5">يظهر أسفل الصفحة الأولى (جدول الأعمال)</p>
+              <h4 className="text-sm font-bold text-slate-900">مقرر / مشرف اللجنة</h4>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                يظهر في أسفل المحضر جهة اليمين
+              </p>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="chair-title" className="block text-xs font-semibold text-slate-700">
-                المسمى الظاهر
-              </label>
-              <input
-                id="chair-title"
-                type="text"
-                value={settings.chairpersonTitle}
-                onChange={(e) => updateField('chairpersonTitle', e.target.value)}
-                placeholder="رئيس اللجنة"
-                className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="chair-name" className="block text-xs font-semibold text-slate-700">
-                اسم رئيس اللجنة
-              </label>
-              <input
-                id="chair-name"
-                type="text"
-                list="settings-member-names"
-                value={settings.chairpersonName}
-                onChange={(e) => updateField('chairpersonName', e.target.value)}
-                placeholder="مثال: أ.د/ محمود محمد محمد جنيدي"
-                className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-              />
-            </div>
-
-            <DriveUrlField
-              id="chair-sig-url"
-              label="رابط صورة التوقيع (جوجل درايف)"
-              placeholder="https://drive.google.com/file/d/.../view"
-              value={settings.chairpersonSignatureUrl}
-              previewAlt="معاينة توقيع رئيس اللجنة"
-              previewHeightClass="h-12"
-              onChange={(val) => updateField('chairpersonSignatureUrl', val)}
-            />
-
-            <div className="space-y-1.5">
-              <label htmlFor="chair-sig-text" className="block text-xs font-semibold text-slate-700">
-                أو توقيع نصي (اختياري)
-              </label>
-              <input
-                id="chair-sig-text"
-                type="text"
-                value={settings.chairpersonSignatureText}
-                onChange={(e) => updateField('chairpersonSignatureText', e.target.value)}
-                placeholder="يُعرض في حال عدم إضافة صورة توقيع"
-                className="w-full px-3.5 py-2 text-xs text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-              />
-            </div>
-          </div>
-
-          {/* Secretary */}
-          <div className="space-y-4 lg:border-l lg:border-[#E2E8F0] lg:pl-6 pt-6 lg:pt-0 border-t lg:border-t-0 border-[#E2E8F0]">
-            <div>
-              <h4 className="text-sm font-bold text-slate-900">مقرر اللجنة</h4>
-              <p className="text-[11px] text-slate-500 mt-0.5">يظهر في تذييل الصفحة الأخيرة</p>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="sec-title" className="block text-xs font-semibold text-slate-700">
+              <label
+                htmlFor="sec-title"
+                className="block text-xs font-semibold text-slate-700"
+              >
                 المسمى الظاهر
               </label>
               <input
@@ -602,14 +358,17 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                 type="text"
                 value={settings.secretaryTitle}
                 onChange={(e) => updateField('secretaryTitle', e.target.value)}
-                placeholder="مقرر اللجنة"
+                placeholder="مثال: مشرف مكافحة العدوى"
                 className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="sec-name" className="block text-xs font-semibold text-slate-700">
-                اسم مقرر اللجنة
+              <label
+                htmlFor="sec-name"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                الاسم
               </label>
               <input
                 id="sec-name"
@@ -617,7 +376,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                 list="settings-member-names"
                 value={settings.secretaryName}
                 onChange={(e) => updateField('secretaryName', e.target.value)}
-                placeholder="مثال: د/ محمود رمضان عبدالسميع"
+                placeholder="مثال: د/ فادي عزت اسحق"
                 className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
               />
             </div>
@@ -633,7 +392,10 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
             />
 
             <div className="space-y-1.5">
-              <label htmlFor="sec-sig-text" className="block text-xs font-semibold text-slate-700">
+              <label
+                htmlFor="sec-sig-text"
+                className="block text-xs font-semibold text-slate-700"
+              >
                 أو توقيع نصي (اختياري)
               </label>
               <input
@@ -650,12 +412,17 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
           {/* Approver */}
           <div className="space-y-4 pt-6 lg:pt-0 border-t lg:border-t-0 border-[#E2E8F0]">
             <div>
-              <h4 className="text-sm font-bold text-slate-900">جهة الاعتماد (يُعتمد)</h4>
-              <p className="text-[11px] text-slate-500 mt-0.5">يظهر أسفل كلمة «يُعتمد» في الصفحة الأخيرة</p>
+              <h4 className="text-sm font-bold text-slate-900">جهة الاعتماد (يعتمد)</h4>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                يظهر أسفل كلمة «يعتمد» جهة اليسار
+              </p>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="approver-title" className="block text-xs font-semibold text-slate-700">
+              <label
+                htmlFor="approver-title"
+                className="block text-xs font-semibold text-slate-700"
+              >
                 الصفة الوظيفية
               </label>
               <input
@@ -663,14 +430,17 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                 type="text"
                 value={settings.approverTitle}
                 onChange={(e) => updateField('approverTitle', e.target.value)}
-                placeholder="مدير عام المستشفى"
+                placeholder="مدير المركز"
                 className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="approver-name" className="block text-xs font-semibold text-slate-700">
-                اسم المُعتمد (اختياري)
+              <label
+                htmlFor="approver-name"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                اسم المُعتمد
               </label>
               <input
                 id="approver-name"
@@ -678,7 +448,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                 list="settings-member-names"
                 value={settings.approverName}
                 onChange={(e) => updateField('approverName', e.target.value)}
-                placeholder="مثال: أ.د/ أحمد عبدالحميد"
+                placeholder="مثال: د/ عمرو فتحي احمد"
                 className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
               />
             </div>
@@ -694,7 +464,10 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
             />
 
             <div className="space-y-1.5">
-              <label htmlFor="approver-sig-text" className="block text-xs font-semibold text-slate-700">
+              <label
+                htmlFor="approver-sig-text"
+                className="block text-xs font-semibold text-slate-700"
+              >
                 أو توقيع نصي (اختياري)
               </label>
               <input

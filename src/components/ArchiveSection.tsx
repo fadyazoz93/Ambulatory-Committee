@@ -737,7 +737,7 @@ export const ArchiveSection: React.FC<ArchiveSectionProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          onOpenMinute(minute.committeeId, minute.monthKey, 'invitation')
+                          onOpenMinute(minute.committeeId, minute.monthKey, 'members')
                         }
                         className="inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap cursor-pointer"
                       >
