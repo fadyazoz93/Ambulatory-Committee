@@ -1111,6 +1111,30 @@ export async function upsertCommitteeInTurso(
   await client.execute(buildCommitteeUpsertStatement(committee));
 }
 
+/**
+ * Permanently deletes a committee and all of its monthly minutes atomically
+ * using indexed deletes (`idx_minutes_committee_month` and PK).
+ * Counter triggers on `monthly_minutes` and `committees` update `centers` automatically.
+ */
+export async function deleteCommitteeInTurso(committeeId: string): Promise<void> {
+  await ensureTursoSchema();
+  const client = getTursoClient();
+
+  await client.batch(
+    [
+      {
+        sql: `DELETE FROM monthly_minutes WHERE committee_id = ?`,
+        args: [committeeId],
+      },
+      {
+        sql: `DELETE FROM committees WHERE id = ?`,
+        args: [committeeId],
+      },
+    ],
+    'write',
+  );
+}
+
 export async function upsertMinuteInTurso(minute: MonthlyMinute): Promise<void> {
   await ensureTursoSchema();
   const client = getTursoClient();

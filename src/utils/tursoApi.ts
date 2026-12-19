@@ -131,6 +131,14 @@ export async function saveCommitteeToTurso(
   await parseApiResponse<{ saved?: boolean }>(res);
 }
 
+export async function deleteCommitteeFromTurso(committeeId: string): Promise<void> {
+  const params = new URLSearchParams({ id: committeeId });
+  const res = await fetch(`/api/committees?${params.toString()}`, {
+    method: 'DELETE',
+  });
+  await parseApiResponse<{ deleted?: boolean }>(res);
+}
+
 export async function saveMinuteToTurso(minute: MonthlyMinute): Promise<void> {
   const res = await fetch('/api/minutes', {
     method: 'PUT',

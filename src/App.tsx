@@ -68,6 +68,7 @@ import {
 } from './components/MedicalIcons';
 import {
   deleteCenterFromTurso,
+  deleteCommitteeFromTurso,
   deleteMinuteFromTurso,
   fetchTursoArchive,
   fetchTursoBootstrap,
@@ -1167,6 +1168,117 @@ export default function App() {
     scheduleCommitteeSync(updatedCommittee);
   };
 
+  const handleEditCommittee = (
+    committeeId: string,
+    name: string,
+    organization: string,
+    description: string,
+  ) => {
+    if (!activeCenter) return;
+    const target = data.committees.find(
+      (c) => c.id === committeeId && c.centerId === activeCenter.id,
+    );
+    if (!target) return;
+
+    const cleanName = name.trim();
+    if (!cleanName) return;
+
+    const cleanOrg = organization.trim();
+    const cleanDesc = description.trim();
+    const baseSettings = buildDefaultCommitteeSettings(target);
+    const oldName = target.name.trim();
+    const updatedCommittee: Committee = {
+      ...target,
+      name: cleanName,
+      organization: cleanOrg,
+      description: cleanDesc,
+      settings: {
+        ...baseSettings,
+        headerLines: cleanOrg || baseSettings.headerLines,
+        agendaPageTitle:
+          baseSettings.agendaPageTitle === `جدول أعمال ${oldName}`
+            ? `جدول أعمال ${cleanName}`
+            : baseSettings.agendaPageTitle,
+        attendancePageTitle:
+          baseSettings.attendancePageTitle === `حضور اجتماع ${oldName}`
+            ? `حضور اجتماع ${cleanName}`
+            : baseSettings.attendancePageTitle,
+        meetingPageTitle:
+          baseSettings.meetingPageTitle ===
+          `اجتماع ${oldName} رقم ({رقم_الاجتماع}) لشهر {الشهر}`
+            ? `اجتماع ${cleanName} رقم ({رقم_الاجتماع}) لشهر {الشهر}`
+            : baseSettings.meetingPageTitle,
+      },
+    };
+
+    setData((prev) => ({
+      ...prev,
+      committees: prev.committees.map((c) =>
+        c.id === committeeId ? updatedCommittee : c,
+      ),
+    }));
+    scheduleCommitteeSync(updatedCommittee, undefined, true);
+    showToast(`تم تعديل بيانات «${cleanName}» بنجاح`);
+  };
+
+  const handleDeleteCommittee = async (committeeId: string) => {
+    if (!activeCenter) return;
+    const remainingCommittees = centerCommittees.filter((c) => c.id !== committeeId);
+    if (remainingCommittees.length === 0) {
+      showToast('يجب بقاء لجنة واحدة على الأقل داخل المركز');
+      return;
+    }
+
+    const targetCommittee = centerCommittees.find((c) => c.id === committeeId);
+    if (!targetCommittee) return;
+
+    const pendingCommTimer = committeeSyncTimersRef.current[committeeId];
+    if (pendingCommTimer) {
+      window.clearTimeout(pendingCommTimer);
+      delete committeeSyncTimersRef.current[committeeId];
+    }
+
+    const minutesToDelete = data.minutes.filter((m) => m.committeeId === committeeId);
+    for (const m of minutesToDelete) {
+      const pendingMinTimer = minuteSyncTimersRef.current[m.id];
+      if (pendingMinTimer) {
+        window.clearTimeout(pendingMinTimer);
+        delete minuteSyncTimersRef.current[m.id];
+      }
+    }
+
+    const deletedSummariesCount = (summariesByCommittee[committeeId] ?? []).length;
+    const deletedMinutesCount = Math.max(minutesToDelete.length, deletedSummariesCount);
+
+    loadedCommitteesRef.current.delete(committeeId);
+    setData((prev) => ({
+      ...prev,
+      committees: prev.committees.filter((c) => c.id !== committeeId),
+      minutes: prev.minutes.filter((m) => m.committeeId !== committeeId),
+    }));
+    setSummariesByCommittee((prev) => {
+      const next = { ...prev };
+      delete next[committeeId];
+      return next;
+    });
+    adjustCenterStatsDelta(activeCenter.id, -1, -deletedMinutesCount);
+
+    if (selectedCommitteeId === committeeId || activeCommittee?.id === committeeId) {
+      const nextCommittee = remainingCommittees[0];
+      if (nextCommittee) {
+        await handleSelectCommittee(nextCommittee.id);
+      }
+    }
+
+    if (storageModeRef.current === 'turso') {
+      void deleteCommitteeFromTurso(committeeId).catch(() => {
+        showToast('تعذر حذف اللجنة من قاعدة البيانات');
+      });
+    }
+
+    showToast(`تم حذف «${targetCommittee.name}» وجميع محاضرها نهائياً`);
+  };
+
   const handleUpdateCommitteeSettings = (updated: CommitteeSettings) => {
     if (!activeCommittee) return;
     const updatedCommittee: Committee = {
@@ -1885,6 +1997,8 @@ export default function App() {
         onLogoutToCenterLogin={handleLogoutToCenterLogin}
         onSelectCommittee={(id) => void handleSelectCommittee(id)}
         onAddCommittee={handleAddCommittee}
+        onEditCommittee={handleEditCommittee}
+        onDeleteCommittee={(id) => void handleDeleteCommittee(id)}
         onSelectMonth={(mk) => void handleSelectMonth(mk)}
         onDeleteMonth={(id) => void handleDeleteMonth(id)}
         onExportBackup={() => void handleExportBackup()}

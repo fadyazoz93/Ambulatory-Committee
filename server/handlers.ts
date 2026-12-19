@@ -6,6 +6,7 @@ import type {
 } from '../src/types/minutes.js';
 import {
   deleteCenterInTurso,
+  deleteCommitteeInTurso,
   deleteMinuteInTurso,
   fetchArchiveMinutes,
   fetchBootstrapData,
@@ -356,38 +357,50 @@ export async function handleCommittees(
   req: ApiRequest,
   res: ServerResponse,
 ): Promise<void> {
-  if (req.method !== 'POST' && req.method !== 'PUT') {
-    sendJson(res, 405, { error: 'Method not allowed' });
-    return;
-  }
-
   if (!isTursoConfigured()) {
-    sendJson(res, 200, { mode: 'local', saved: false });
+    sendJson(res, 200, { mode: 'local', saved: false, deleted: false });
     return;
   }
 
   try {
-    const body = await readJsonBody<{
-      committee?: unknown;
-      initialMinute?: unknown;
-    }>(req);
+    if (req.method === 'POST' || req.method === 'PUT') {
+      const body = await readJsonBody<{
+        committee?: unknown;
+        initialMinute?: unknown;
+      }>(req);
 
-    if (!isValidCommittee(body.committee)) {
-      sendJson(res, 400, { error: 'بيانات اللجنة غير مكتملة أو غير صالحة' });
+      if (!isValidCommittee(body.committee)) {
+        sendJson(res, 400, { error: 'بيانات اللجنة غير مكتملة أو غير صالحة' });
+        return;
+      }
+
+      let validInitialMinute: MonthlyMinute | undefined;
+      if (body.initialMinute !== undefined) {
+        if (!isValidMinute(body.initialMinute)) {
+          sendJson(res, 400, { error: 'بيانات المحضر المبدئي غير صالحة' });
+          return;
+        }
+        validInitialMinute = body.initialMinute;
+      }
+
+      await upsertCommitteeInTurso(body.committee, validInitialMinute);
+      sendJson(res, 200, { mode: 'turso', saved: true });
       return;
     }
 
-    let validInitialMinute: MonthlyMinute | undefined;
-    if (body.initialMinute !== undefined) {
-      if (!isValidMinute(body.initialMinute)) {
-        sendJson(res, 400, { error: 'بيانات المحضر المبدئي غير صالحة' });
+    if (req.method === 'DELETE') {
+      const id = getQueryParam(req, 'id');
+      if (!isValidId(id)) {
+        sendJson(res, 400, { error: 'معرف اللجنة غير صالح' });
         return;
       }
-      validInitialMinute = body.initialMinute;
+
+      await deleteCommitteeInTurso(id);
+      sendJson(res, 200, { mode: 'turso', deleted: true });
+      return;
     }
 
-    await upsertCommitteeInTurso(body.committee, validInitialMinute);
-    sendJson(res, 200, { mode: 'turso', saved: true });
+    sendJson(res, 405, { error: 'Method not allowed' });
   } catch (err) {
     handleServerError(res, err);
   }
