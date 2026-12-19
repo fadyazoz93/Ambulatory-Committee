@@ -10,6 +10,8 @@ import {
   Settings,
   Archive,
   LogOut,
+  PanelRightOpen,
+  PanelRightClose,
 } from 'lucide-react';
 import {
   AppDataState,
@@ -21,6 +23,7 @@ import {
   MeetingInvitation,
   MinuteSummary,
   MonthlyMinute,
+  PreviousMonthCandidate,
   TopicCategory,
   TopicItem,
   WorkspaceSection,
@@ -28,6 +31,7 @@ import {
 import {
   ARABIC_WEEKDAYS,
   MEETING_WEEK_ORDINALS,
+  buildPreviousMonthCandidates,
   calculateScheduledMeetingDate,
   createEmptyMinute,
   findPreviousMinute,
@@ -189,7 +193,26 @@ export default function App() {
 
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('members');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('committee_sidebar_collapsed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const handleToggleDesktopSidebar = () => {
+    setDesktopSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('committee_sidebar_collapsed_v1', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -514,7 +537,7 @@ export default function App() {
     );
   }, [activeCommittee, committeeMinutes, selectedMonthKey]);
 
-  const { minute: previousMinute } = useMemo(() => {
+  const { minute: previousMinute, isExactPreviousMonth } = useMemo(() => {
     if (!activeCommittee || !activeMinute) {
       return { minute: null, isExactPreviousMonth: false };
     }
@@ -524,6 +547,11 @@ export default function App() {
       activeMinute.monthKey,
     );
   }, [centerMinutes, activeCommittee, activeMinute]);
+
+  const previousCandidates: PreviousMonthCandidate[] = useMemo(() => {
+    if (!activeMinute) return [];
+    return buildPreviousMonthCandidates(activeMinute, previousMinute);
+  }, [activeMinute, previousMinute]);
 
   const memberNames = useMemo(
     () =>
@@ -1488,6 +1516,69 @@ export default function App() {
     );
   };
 
+  const handleClassifyCandidate = (
+    candidate: PreviousMonthCandidate,
+    target: 'accomplished' | 'not_accomplished' | 'pending',
+  ) => {
+    const src = candidate.sourceTopic;
+    updateActiveMinute((m) => {
+      const cleanedAccomplished = m.accomplishedTopics.filter(
+        (t) => t.sourceTopicId !== src.id,
+      );
+      const cleanedNotAccomplished = m.notAccomplishedTopics.filter(
+        (t) => t.sourceTopicId !== src.id,
+      );
+      const cleanedSkipped = (m.skippedPreviousTopicIds ?? []).filter(
+        (id) => id !== src.id,
+      );
+
+      if (target === 'pending') {
+        return {
+          ...m,
+          accomplishedTopics: cleanedAccomplished,
+          notAccomplishedTopics: cleanedNotAccomplished,
+          skippedPreviousTopicIds: cleanedSkipped,
+        };
+      }
+
+      const carriedItem: TopicItem = {
+        id: generateId(target === 'accomplished' ? 'acc' : 'nacc'),
+        topic: src.topic,
+        recommendations: src.recommendations,
+        executionOwner: src.executionOwner,
+        timeframe: src.timeframe,
+        followupOwner: src.followupOwner,
+        obstacles: src.obstacles ?? '',
+        sourceTopicId: src.id,
+        sourceOrigin: candidate.origin,
+      };
+
+      if (target === 'accomplished') {
+        return {
+          ...m,
+          accomplishedTopics: [...cleanedAccomplished, carriedItem],
+          notAccomplishedTopics: cleanedNotAccomplished,
+          skippedPreviousTopicIds: cleanedSkipped,
+        };
+      }
+
+      return {
+        ...m,
+        accomplishedTopics: cleanedAccomplished,
+        notAccomplishedTopics: [...cleanedNotAccomplished, carriedItem],
+        skippedPreviousTopicIds: cleanedSkipped,
+      };
+    });
+
+    if (target === 'accomplished') {
+      showToast('تم تحديد الموضوع كـ «تم الإنجاز»');
+    } else if (target === 'not_accomplished') {
+      showToast('تمت إضافة الموضوع تحت «ما لم يتم إنجازه من الاجتماع السابق»');
+    } else {
+      showToast('تم إلغاء تحديد الموضوع');
+    }
+  };
+
   const handleImportBackup = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -1730,12 +1821,6 @@ export default function App() {
 
   const currentMonthLabel = formatMonthKeyArabic(activeMinute.monthKey);
   const activeTopicsCount = activeMinute.currentTopics.length;
-  const previousHasTopics =
-    previousMinute !== null &&
-    previousMinute.currentTopics.length +
-      previousMinute.notAccomplishedTopics.length +
-      previousMinute.accomplishedTopics.length >
-      0;
 
   const activeCommitteeSettings = buildDefaultCommitteeSettings(
     activeCommittee,
@@ -1800,6 +1885,8 @@ export default function App() {
         selectedMonthKey={activeMinute.monthKey}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        desktopCollapsed={desktopSidebarCollapsed}
+        onToggleDesktopCollapsed={handleToggleDesktopSidebar}
         onSwitchCenter={(centerId) => void handleLoginCenter(centerId)}
         onUpdateCenterSchedule={handleUpdateCenterSchedule}
         onLogoutToCenterLogin={handleLogoutToCenterLogin}
@@ -1824,6 +1911,27 @@ export default function App() {
               aria-label="فتح قائمة المراكز واللجان والأشهر"
             >
               <Menu className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleDesktopSidebar}
+              title={desktopSidebarCollapsed ? 'إظهار القائمة الجانبية' : 'إخفاء القائمة الجانبية'}
+              aria-label={desktopSidebarCollapsed ? 'إظهار القائمة الجانبية' : 'إخفاء القائمة الجانبية'}
+              className={`hidden lg:inline-flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-xl border transition-colors cursor-pointer shrink-0 ${
+                desktopSidebarCollapsed
+                  ? 'bg-[#0D9488]/10 border-[#0D9488]/30 text-[#0F766E] hover:bg-[#0D9488]/15'
+                  : 'bg-white border-[#E2E8F0] text-slate-600 hover:text-[#0D9488] hover:border-[#0D9488]/40'
+              }`}
+            >
+              {desktopSidebarCollapsed ? (
+                <>
+                  <PanelRightOpen className="w-4 h-4" aria-hidden="true" />
+                  <span className="text-xs font-semibold">القائمة</span>
+                </>
+              ) : (
+                <PanelRightClose className="w-4 h-4" aria-hidden="true" />
+              )}
             </button>
 
             <nav
@@ -1984,17 +2092,46 @@ export default function App() {
           {activeSection === 'topics' && (
             <TopicsSection
               topics={activeMinute.currentTopics}
+              kpiTemplates={activeCommitteeSettings.kpiTemplates ?? []}
               performanceIndicators={activeMinute.performanceIndicators ?? []}
+              performanceIndicatorValues={activeMinute.performanceIndicatorValues ?? {}}
               memberNames={memberNames}
-              previousMonthKey={previousMinute?.monthKey ?? null}
-              hasPreviousTopics={previousHasTopics}
+              previousMinute={previousMinute}
+              isExactPreviousMonth={isExactPreviousMonth}
+              previousCandidates={previousCandidates}
+              onClassifyCandidate={handleClassifyCandidate}
               onAddTopic={handleAddTopic}
               onUpdateTopic={handleUpdateTopic}
               onDeleteTopic={handleDeleteTopic}
               onImportTopicsFromPrevious={handleImportTopicsFromPrevious}
+              onChangePerformanceIndicatorValue={(templateId, templateName, value) =>
+                updateActiveMinute((m) => {
+                  const nextValues = {
+                    ...(m.performanceIndicatorValues ?? {}),
+                    [templateId]: value,
+                  };
+                  const cleanName = templateName.trim();
+                  const filteredLegacy = (m.performanceIndicators ?? []).filter(
+                    (entry) => {
+                      const colonIdx = entry.indexOf(':');
+                      if (colonIdx === -1) return true;
+                      return entry.slice(0, colonIdx).trim() !== cleanName;
+                    },
+                  );
+                  return {
+                    ...m,
+                    performanceIndicatorValues: nextValues,
+                    performanceIndicators: filteredLegacy,
+                  };
+                })
+              }
               onChangePerformanceIndicators={(items) =>
                 updateActiveMinute((m) => ({ ...m, performanceIndicators: items }))
               }
+              onOpenSettings={() => {
+                setActiveSection('settings');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
             />
           )}
 

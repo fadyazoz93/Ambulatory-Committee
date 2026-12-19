@@ -8,7 +8,10 @@ import {
   getArabicWeekday,
   getMonthNumberPlain,
 } from '../utils/months';
-import { buildDefaultCommitteeSettings } from '../utils/storage';
+import {
+  buildDefaultCommitteeSettings,
+  resolveFormattedPerformanceIndicators,
+} from '../utils/storage';
 import { DriveImage } from '../utils/driveImage';
 
 interface OfficialPrintViewProps {
@@ -50,6 +53,20 @@ function formatWordMeetingHeading(rawMeetingNumber: string, monthKey: string): s
   const monthPlain = getMonthNumberPlain(monthKey);
   return `الاجتماع رقم (${monthPlain})`;
 }
+
+/**
+ * Clean vector accent marker for official minute section headings (replaces raw ❖ glyph).
+ */
+const SectionHeadingMarker: React.FC = () => (
+  <svg
+    aria-hidden="true"
+    viewBox="0 0 6 14"
+    className="w-1.5 h-3.5 shrink-0 text-[#0D9488] print:text-black"
+    fill="currentColor"
+  >
+    <rect x="1.5" y="1" width="3" height="12" rx="1.5" />
+  </svg>
+);
 
 /**
  * Classic Word double sky-blue rectangular page border with top header.
@@ -145,20 +162,19 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
   const weekday = getArabicWeekday(minute.invitation.date);
   const slashDate = formatSlashDate(minute.invitation.date);
 
-  const displayTopics: TopicItem[] = useMemo(() => {
-    if (minute.currentTopics.length > 0) {
-      return minute.currentTopics;
-    }
-    return [...minute.notAccomplishedTopics, ...minute.accomplishedTopics];
-  }, [
-    minute.currentTopics,
-    minute.notAccomplishedTopics,
-    minute.accomplishedTopics,
-  ]);
+  const displayTopics: TopicItem[] = useMemo(
+    () => minute.currentTopics,
+    [minute.currentTopics],
+  );
+
+  const notAccomplishedTopics: TopicItem[] = useMemo(
+    () => minute.notAccomplishedTopics.filter((t) => t.topic.trim().length > 0),
+    [minute.notAccomplishedTopics],
+  );
 
   const performanceIndicators = useMemo(
-    () => (minute.performanceIndicators ?? []).map((k) => k.trim()).filter(Boolean),
-    [minute.performanceIndicators],
+    () => resolveFormattedPerformanceIndicators(minute, settings),
+    [minute, settings],
   );
 
   const secretaryTitle = settings.secretaryTitle.trim() || 'مقرر اللجنة';
@@ -172,7 +188,11 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
 
   // Gently tighten spacing when there are many rows so the entire minute stays on 1 A4 page
   const isDense =
-    minute.members.length + displayTopics.length + performanceIndicators.length > 13;
+    minute.members.length +
+      displayTopics.length +
+      notAccomplishedTopics.length +
+      performanceIndicators.length >
+    13;
 
   const cellPad = isDense ? 'py-0.5 px-1.5' : 'py-1 px-2';
   const tableText = isDense
@@ -307,8 +327,26 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
               <h4 className={`${sectionText} font-bold text-black mb-0.5`}>
                 وتم مناقشة الاتى
               </h4>
+
+              {notAccomplishedTopics.length > 0 && (
+                <div className={isDense ? 'mb-1' : 'mb-1.5'}>
+                  <div className={`${sectionText} font-bold text-black flex items-center gap-1.5 mb-0.5`}>
+                    <SectionHeadingMarker />
+                    <span>ما لم يتم إنجازه من الاجتماع السابق:</span>
+                  </div>
+                  <ol className={`pr-5 space-y-0 ${tableText} text-black`}>
+                    {notAccomplishedTopics.map((item, idx) => (
+                      <li key={item.id} className="flex items-start gap-1.5">
+                        <span className="font-mono-num shrink-0">{idx + 1})</span>
+                        <span>{item.topic}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
               <div className={`${sectionText} font-bold text-black flex items-center gap-1.5 mb-0.5`}>
-                <span aria-hidden="true">❖</span>
+                <SectionHeadingMarker />
                 <span>موضوعات الاجتماع:</span>
               </div>
 
@@ -332,7 +370,7 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
             {performanceIndicators.length > 0 && (
               <div>
                 <div className={`${sectionText} font-bold text-black flex items-center gap-1.5 mb-0.5`}>
-                  <span aria-hidden="true">❖</span>
+                  <SectionHeadingMarker />
                   <span>مؤشرات الأداء:</span>
                 </div>
                 <ol className={`pr-5 space-y-0 ${tableText} text-black`}>
@@ -349,7 +387,7 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
             {/* Topics & Recommendations 5-Column Black-Bordered Table */}
             <div className="space-y-1">
               <div className={`${sectionText} font-bold text-black flex items-center gap-1.5`}>
-                <span aria-hidden="true">❖</span>
+                <SectionHeadingMarker />
                 <span>الموضوعات والتوصيات:</span>
               </div>
 

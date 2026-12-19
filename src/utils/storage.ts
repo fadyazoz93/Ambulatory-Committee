@@ -108,7 +108,100 @@ export function buildDefaultCommitteeSettings(
     meetingWeekday:
       typeof existing?.meetingWeekday === 'number' ? existing.meetingWeekday : null,
     meetingWeekOrdinal: existing?.meetingWeekOrdinal ?? 'first',
+    kpiTemplates: Array.isArray(existing?.kpiTemplates)
+      ? existing.kpiTemplates.filter(
+          (k) => k && typeof k.id === 'string' && typeof k.name === 'string',
+        )
+      : [],
   };
+}
+
+/**
+ * Formats a user-entered KPI percentage value cleanly (appends % when a numeric rate has no unit).
+ */
+export function formatKpiPercentage(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('%') || trimmed.includes('٪')) return trimmed;
+  // Append % when the value is numeric (e.g. "59.62" or "85")
+  if (/^[\d٠-٩.,+\-\s]+$/.test(trimmed)) {
+    return `${trimmed}%`;
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts a legacy value from `minute.performanceIndicators` if an entry starts with `templateName : value`.
+ */
+export function extractLegacyKpiValue(
+  performanceIndicators: string[] | undefined,
+  templateName: string,
+): string {
+  const target = templateName.trim();
+  if (!target || !Array.isArray(performanceIndicators)) return '';
+  for (const entry of performanceIndicators) {
+    const trimmed = entry.trim();
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx === -1) continue;
+    const prefix = trimmed.slice(0, colonIdx).trim();
+    if (prefix === target) {
+      return trimmed.slice(colonIdx + 1).trim().replace(/[%٪]\s*$/, '').trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolves all printable performance indicator lines ("اسم المؤشر : النسبة%") combining
+ * Settings templates + per-month percentage values + any legacy free-text entries.
+ */
+export function resolveFormattedPerformanceIndicators(
+  minute: MonthlyMinute,
+  settings: CommitteeSettings,
+): string[] {
+  const templates = (settings.kpiTemplates ?? []).filter(
+    (t) => t.name.trim().length > 0,
+  );
+  const valuesMap = minute.performanceIndicatorValues ?? {};
+  const legacyList = (minute.performanceIndicators ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const matchedLegacyIndices = new Set<number>();
+  const resolved: string[] = [];
+
+  for (const tpl of templates) {
+    const cleanName = tpl.name.trim();
+    let rawVal = (valuesMap[tpl.id] ?? '').trim();
+
+    // Check if there is a legacy entry with this exact template name
+    const legacyMatchIdx = legacyList.findIndex((entry) => {
+      const colonIdx = entry.indexOf(':');
+      if (colonIdx === -1) return false;
+      return entry.slice(0, colonIdx).trim() === cleanName;
+    });
+
+    if (legacyMatchIdx !== -1) {
+      matchedLegacyIndices.add(legacyMatchIdx);
+      if (!rawVal) {
+        const entry = legacyList[legacyMatchIdx];
+        rawVal = entry.slice(entry.indexOf(':') + 1).trim();
+      }
+    }
+
+    if (rawVal) {
+      resolved.push(`${cleanName} : ${formatKpiPercentage(rawVal)}`);
+    }
+  }
+
+  // Keep any unmatched legacy free-text entries so historical minutes never lose data
+  legacyList.forEach((entry, idx) => {
+    if (!matchedLegacyIndices.has(idx)) {
+      resolved.push(entry);
+    }
+  });
+
+  return resolved;
 }
 
 export function normalizeAppDataState(parsed: Partial<AppDataState>): AppDataState {
@@ -177,6 +270,15 @@ export function normalizeAppDataState(parsed: Partial<AppDataState>): AppDataSta
       accomplishedTopics: normalizeTopics(m.accomplishedTopics),
       notAccomplishedTopics: normalizeTopics(m.notAccomplishedTopics),
       currentTopics: normalizeTopics(m.currentTopics),
+      performanceIndicators: Array.isArray(m.performanceIndicators)
+        ? m.performanceIndicators
+        : [],
+      performanceIndicatorValues:
+        m.performanceIndicatorValues &&
+        typeof m.performanceIndicatorValues === 'object' &&
+        !Array.isArray(m.performanceIndicatorValues)
+          ? m.performanceIndicatorValues
+          : {},
       monthlyRecommendations: Array.isArray(m.monthlyRecommendations)
         ? m.monthlyRecommendations
         : [],

@@ -8,22 +8,45 @@ import {
   ClipboardList,
   BarChart3,
   Copy,
+  History,
+  XCircle,
+  RotateCcw,
+  Settings,
 } from 'lucide-react';
-import { TopicItem } from '../types/minutes';
+import {
+  KpiTemplate,
+  MonthlyMinute,
+  PreviousMonthCandidate,
+  TopicItem,
+} from '../types/minutes';
 import { formatMonthKeyArabic, generateId } from '../utils/months';
-import { StatusBadge } from './MedicalIcons';
+import { extractLegacyKpiValue, formatKpiPercentage } from '../utils/storage';
+import { AnimatedStatusCheck, StatusBadge } from './MedicalIcons';
 
 interface TopicsSectionProps {
   topics: TopicItem[];
+  kpiTemplates: KpiTemplate[];
   performanceIndicators: string[];
+  performanceIndicatorValues: Record<string, string>;
   memberNames: string[];
-  previousMonthKey: string | null;
-  hasPreviousTopics: boolean;
+  previousMinute: MonthlyMinute | null;
+  isExactPreviousMonth: boolean;
+  previousCandidates: PreviousMonthCandidate[];
+  onClassifyCandidate: (
+    candidate: PreviousMonthCandidate,
+    target: 'accomplished' | 'not_accomplished' | 'pending',
+  ) => void;
   onAddTopic: (item: TopicItem) => void;
   onUpdateTopic: (item: TopicItem) => void;
   onDeleteTopic: (topicId: string) => void;
   onImportTopicsFromPrevious: () => void;
+  onChangePerformanceIndicatorValue: (
+    templateId: string,
+    templateName: string,
+    value: string,
+  ) => void;
   onChangePerformanceIndicators: (items: string[]) => void;
+  onOpenSettings: () => void;
 }
 
 interface TopicFormState {
@@ -39,19 +62,24 @@ const TIMEFRAME_PRESETS = ['خلال الاجتماع', 'شهر', 'أسبوعا�
 
 export const TopicsSection: React.FC<TopicsSectionProps> = ({
   topics,
+  kpiTemplates,
   performanceIndicators,
+  performanceIndicatorValues,
   memberNames,
-  previousMonthKey,
-  hasPreviousTopics,
+  previousMinute,
+  isExactPreviousMonth,
+  previousCandidates,
+  onClassifyCandidate,
   onAddTopic,
   onUpdateTopic,
   onDeleteTopic,
   onImportTopicsFromPrevious,
+  onChangePerformanceIndicatorValue,
   onChangePerformanceIndicators,
+  onOpenSettings,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [modalState, setModalState] = useState<TopicFormState | null>(null);
-  const [newKpiText, setNewKpiText] = useState('');
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -66,6 +94,20 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
         item.followupOwner.toLowerCase().includes(normalizedQuery),
     );
   }, [topics, normalizedQuery]);
+
+  const previousMonthKey = previousMinute?.monthKey ?? null;
+  const previousMonthLabel = previousMonthKey
+    ? formatMonthKeyArabic(previousMonthKey)
+    : null;
+  const hasPreviousTopics = previousCandidates.length > 0;
+
+  const pendingCount = previousCandidates.filter((c) => c.decision === 'pending').length;
+  const accomplishedCount = previousCandidates.filter(
+    (c) => c.decision === 'accomplished',
+  ).length;
+  const notAccomplishedCount = previousCandidates.filter(
+    (c) => c.decision === 'not_accomplished',
+  ).length;
 
   const openAddModal = () => {
     setModalState({
@@ -111,21 +153,43 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
     setModalState(null);
   };
 
-  const handleAddKpi = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newKpiText.trim();
-    if (!trimmed) return;
-    onChangePerformanceIndicators([...performanceIndicators, trimmed]);
-    setNewKpiText('');
+  const validKpiTemplates = useMemo(
+    () => kpiTemplates.filter((t) => t.name.trim().length > 0),
+    [kpiTemplates],
+  );
+
+  const templateNameSet = useMemo(
+    () => new Set(validKpiTemplates.map((t) => t.name.trim())),
+    [validKpiTemplates],
+  );
+
+  // Any historical free-text KPI entries that don't correspond to a configured Settings template
+  const unmatchedLegacyIndicators = useMemo(
+    () =>
+      performanceIndicators
+        .map((text, index) => ({ text: text.trim(), index }))
+        .filter(({ text }) => {
+          if (!text) return false;
+          const colonIdx = text.indexOf(':');
+          if (colonIdx === -1) return true;
+          const prefix = text.slice(0, colonIdx).trim();
+          return !templateNameSet.has(prefix);
+        }),
+    [performanceIndicators, templateNameSet],
+  );
+
+  const getTemplateDisplayValue = (tpl: KpiTemplate): string => {
+    if (Object.prototype.hasOwnProperty.call(performanceIndicatorValues, tpl.id)) {
+      return performanceIndicatorValues[tpl.id] ?? '';
+    }
+    return extractLegacyKpiValue(performanceIndicators, tpl.name);
   };
 
-  const handleUpdateKpi = (index: number, value: string) => {
-    const next = [...performanceIndicators];
-    next[index] = value;
-    onChangePerformanceIndicators(next);
-  };
+  const filledTemplatesCount = validKpiTemplates.filter(
+    (tpl) => getTemplateDisplayValue(tpl).trim().length > 0,
+  ).length;
 
-  const handleDeleteKpi = (index: number) => {
+  const handleDeleteLegacyKpi = (index: number) => {
     onChangePerformanceIndicators(performanceIndicators.filter((_, i) => i !== index));
   };
 
@@ -134,6 +198,145 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
       className="space-y-4 sm:space-y-5"
       aria-label="موضوعات الاجتماع ومؤشرات الأداء"
     >
+      {/* Previous Month Topics Review (Accomplished vs Not Accomplished) */}
+      {previousMinute && previousMonthLabel && previousCandidates.length > 0 && (
+        <div className="bento-card overflow-hidden">
+          <div className="px-4 sm:px-5 py-4 bg-[#F8FAFC] border-b border-[#E2E8F0] space-y-2">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-[#0D9488]/10 text-[#0D9488] flex items-center justify-center shrink-0 mt-0.5">
+                <History className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900 leading-snug">
+                  مراجعة موضوعات الاجتماع السابق ({previousMonthLabel})
+                </h2>
+                <p className="text-xs text-slate-600 leading-5">
+                  حدّد لكل موضوع ما تم إنجازه وما لم يتم إنجازه؛ ستظهر الموضوعات المحددة كـ «لم يتم الإنجاز» تلقائياً في المحضر الرسمي تحت عنوان «ما لم يتم إنجازه من الاجتماع السابق» بعنوان الموضوع فقط.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 font-metric pt-0.5">
+                  <span>
+                    {isExactPreviousMonth
+                      ? `الشهر السابق مباشرة (${previousMonthLabel})`
+                      : `آخر محضر سابق متاح (${previousMonthLabel})`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <StatusBadge
+                    tone="warning"
+                    label={`بانتظار التحديد: ${pendingCount}`}
+                    withIcon={false}
+                  />
+                  <StatusBadge
+                    tone="compliant"
+                    label={`تم الإنجاز: ${accomplishedCount}`}
+                    withIcon={false}
+                  />
+                  <StatusBadge
+                    tone="critical"
+                    label={`لم يتم الإنجاز: ${notAccomplishedCount}`}
+                    withIcon={false}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="divide-y divide-[#E2E8F0]">
+            {previousCandidates.map((candidate, index) => {
+              const { sourceTopic, origin, decision } = candidate;
+              const rowSurface =
+                decision === 'accomplished'
+                  ? 'bg-[#DCFCE7]/25'
+                  : decision === 'not_accomplished'
+                    ? 'bg-[#FEE2E2]/25'
+                    : 'bg-white';
+
+              return (
+                <div
+                  key={sourceTopic.id}
+                  className={`p-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 transition-colors duration-200 ${rowSurface}`}
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <span className="font-metric font-bold text-slate-700">
+                        {index + 1})
+                      </span>
+                      <span>
+                        {origin === 'current'
+                          ? `موضوع اجتماع ${previousMonthLabel}`
+                          : `مُرحّل غير منجز من ${previousMonthLabel}`}
+                      </span>
+                      <StatusBadge
+                        tone={
+                          decision === 'accomplished'
+                            ? 'compliant'
+                            : decision === 'not_accomplished'
+                              ? 'critical'
+                              : 'warning'
+                        }
+                        label={
+                          decision === 'accomplished'
+                            ? 'تم الإنجاز'
+                            : decision === 'not_accomplished'
+                              ? 'لم يتم الإنجاز'
+                              : 'بانتظار التحديد'
+                        }
+                      />
+                    </div>
+                    <p className="text-sm font-bold text-slate-900 leading-snug">
+                      {sourceTopic.topic}
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onClassifyCandidate(candidate, 'accomplished')}
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-3.5 py-2 text-xs font-semibold rounded-xl border transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
+                        decision === 'accomplished'
+                          ? 'bg-[#10B981] text-white border-[#10B981] shadow-[0_1px_3px_rgba(16,185,129,0.28)]'
+                          : 'bg-white text-[#047857] border-[#10B981]/35 hover:bg-[#DCFCE7]/50'
+                      }`}
+                    >
+                      <AnimatedStatusCheck
+                        checked={decision === 'accomplished'}
+                        size={16}
+                        inverted={decision === 'accomplished'}
+                      />
+                      <span>تم الإنجاز</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onClassifyCandidate(candidate, 'not_accomplished')}
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-3.5 py-2 text-xs font-semibold rounded-xl border transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
+                        decision === 'not_accomplished'
+                          ? 'bg-[#EF4444] text-white border-[#EF4444] shadow-[0_1px_3px_rgba(239,68,68,0.28)]'
+                          : 'bg-white text-[#B91C1C] border-[#EF4444]/35 hover:bg-[#FEE2E2]/50'
+                      }`}
+                    >
+                      <XCircle className="w-4 h-4" aria-hidden="true" />
+                      <span>لم يتم الإنجاز</span>
+                    </button>
+
+                    {decision !== 'pending' && (
+                      <button
+                        type="button"
+                        onClick={() => onClassifyCandidate(candidate, 'pending')}
+                        title="إلغاء التحديد"
+                        className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-2 text-xs font-medium text-slate-600 bg-white sm:bg-transparent border border-[#E2E8F0] sm:border-transparent hover:text-[#EF4444] hover:bg-[#FEE2E2]/50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>إلغاء</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Unified Topics & Recommendations Table (exact 5 columns from the uploaded Word minute) */}
       <div className="bento-card overflow-hidden">
         <div className="px-4 sm:px-5 py-4 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -159,14 +362,14 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {hasPreviousTopics && previousMonthKey && (
+            {hasPreviousTopics && previousMonthLabel && (
               <button
                 type="button"
                 onClick={onImportTopicsFromPrevious}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>استيراد من {formatMonthKeyArabic(previousMonthKey)}</span>
+                <span>نسخ من {previousMonthLabel}</span>
               </button>
             )}
 
@@ -364,77 +567,154 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
         )}
       </div>
 
-      {/* Performance Indicators ("مؤشرات الأداء") matching the uploaded Word minute */}
+      {/* Performance Indicators ("مؤشرات الأداء") — Percentage-only entry from Settings templates */}
       <div className="bento-card overflow-hidden">
-        <div className="px-5 py-4 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-start gap-3">
-          <div className="w-9 h-9 rounded-xl bg-[#0284C7]/10 text-[#0284C7] flex items-center justify-center shrink-0 mt-0.5">
-            <BarChart3 className="w-4 h-4" aria-hidden="true" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-base font-bold text-slate-900">مؤشرات الأداء</h3>
-              <StatusBadge
-                tone="neutral"
-                label={`${performanceIndicators.length} مؤشر`}
-                withIcon={false}
-              />
+        <div className="px-4 sm:px-5 py-4 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-[#0284C7]/10 text-[#0284C7] flex items-center justify-center shrink-0 mt-0.5">
+              <BarChart3 className="w-4 h-4" aria-hidden="true" />
             </div>
-            <p className="mt-1 text-xs text-slate-600">
-              تظهر تحت قسم «مؤشرات الأداء» مباشرة في المعاينة والطباعة الرسمية (مثال: معدل الالتزام بغسيل الأيدي : 59.62%).
-            </p>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-bold text-slate-900">مؤشرات الأداء</h3>
+                <StatusBadge
+                  tone={filledTemplatesCount > 0 ? 'compliant' : 'neutral'}
+                  label={
+                    validKpiTemplates.length > 0
+                      ? `مُدخل ${filledTemplatesCount} من ${validKpiTemplates.length}`
+                      : `${unmatchedLegacyIndicators.length} مؤشر`
+                  }
+                  withIcon={false}
+                />
+              </div>
+              <p className="mt-1 text-xs text-slate-600">
+                أدخل النسبة المئوية فقط لكل مؤشر معرّف في الإعدادات؛ تُعرض المؤشرات المُدخَلة تلقائياً في المحضر الرسمي.
+              </p>
+            </div>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:text-[#0D9488] hover:border-[#0D9488]/40 border border-[#E2E8F0] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5 text-[#0D9488]" aria-hidden="true" />
+            <span>إدارة المؤشرات في الإعدادات</span>
+          </button>
         </div>
 
-        <div className="p-5 space-y-3">
-          {performanceIndicators.length === 0 ? (
-            <p className="text-xs text-slate-500">
-              لا توجد مؤشرات أداء مضافة لهذا الشهر بعد.
-            </p>
+        <div className="p-4 sm:p-5 space-y-4">
+          {validKpiTemplates.length === 0 ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-[#F8FAFC] border border-dashed border-[#CBD5E1]">
+              <p className="text-xs text-slate-600 leading-5">
+                لم يتم إضافة أسماء مؤشرات الأداء لهذه اللجنة بعد. انتقل إلى «٥. الإعدادات» لإضافة المؤشرات الثابتة مرة واحدة ليظهر لك حقل إدخال النسبة فقط هنا.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>إضافة المؤشرات في الإعدادات</span>
+              </button>
+            </div>
           ) : (
-            <div className="space-y-2">
-              {performanceIndicators.map((kpi, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <span className="w-7 text-center font-metric text-xs font-bold text-slate-600 shrink-0">
-                    {idx + 1})
-                  </span>
-                  <input
-                    type="text"
-                    value={kpi}
-                    onChange={(e) => handleUpdateKpi(idx, e.target.value)}
-                    className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-                  />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {validKpiTemplates.map((tpl, idx) => {
+                const currentVal = getTemplateDisplayValue(tpl);
+                const formattedPreview = formatKpiPercentage(currentVal);
+                return (
+                  <div
+                    key={tpl.id}
+                    className={`p-3.5 rounded-xl border transition-colors ${
+                      currentVal.trim()
+                        ? 'bg-[#F0FDFA]/50 border-[#0D9488]/30'
+                        : 'bg-[#F8FAFC]/70 border-[#E2E8F0]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <label
+                        htmlFor={`kpi-rate-${tpl.id}`}
+                        className="flex items-start gap-2 min-w-0 flex-1 text-sm font-bold text-slate-900 leading-snug"
+                      >
+                        <span className="font-metric text-xs font-bold text-[#0D9488] mt-0.5 shrink-0">
+                          {idx + 1})
+                        </span>
+                        <span className="break-words">{tpl.name}</span>
+                      </label>
+
+                      <div className="relative w-28 sm:w-32 shrink-0">
+                        <input
+                          id={`kpi-rate-${tpl.id}`}
+                          type="text"
+                          inputMode="decimal"
+                          dir="ltr"
+                          value={currentVal}
+                          onChange={(e) =>
+                            onChangePerformanceIndicatorValue(
+                              tpl.id,
+                              tpl.name,
+                              e.target.value,
+                            )
+                          }
+                          placeholder="59.62"
+                          className="w-full pl-7 pr-3 py-2 text-sm font-metric font-bold text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488] text-center placeholder:font-normal placeholder:text-slate-400"
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500"
+                        >
+                          %
+                        </span>
+                      </div>
+                    </div>
+
+                    {formattedPreview && (
+                      <div className="mt-2 pt-2 border-t border-[#E2E8F0]/70 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <span className="truncate">
+                          في المحضر: <strong className="text-slate-900">{tpl.name} : {formattedPreview}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangePerformanceIndicatorValue(tpl.id, tpl.name, '')
+                          }
+                          className="text-slate-400 hover:text-[#EF4444] shrink-0 cursor-pointer"
+                          title="مسح النسبة"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {unmatchedLegacyIndicators.length > 0 && (
+            <div className="pt-3 border-t border-[#E2E8F0] space-y-2">
+              <p className="text-[11px] font-semibold text-slate-500">
+                مؤشرات نصية سابقة مسجلة في هذا المحضر:
+              </p>
+              {unmatchedLegacyIndicators.map(({ text, index }) => (
+                <div
+                  key={index}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-slate-700"
+                >
+                  <span className="truncate">{text}</span>
                   <button
                     type="button"
-                    onClick={() => handleDeleteKpi(idx)}
+                    onClick={() => handleDeleteLegacyKpi(index)}
                     title="حذف المؤشر"
-                    className="p-2 text-slate-400 hover:text-[#EF4444] hover:bg-[#FEE2E2]/60 rounded-xl cursor-pointer transition-colors"
+                    className="p-1 text-slate-400 hover:text-[#EF4444] rounded-lg cursor-pointer shrink-0"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               ))}
             </div>
           )}
-
-          <form
-            onSubmit={handleAddKpi}
-            className="flex flex-col sm:flex-row gap-2 pt-3 border-t border-[#E2E8F0]"
-          >
-            <input
-              type="text"
-              value={newKpiText}
-              onChange={(e) => setNewKpiText(e.target.value)}
-              placeholder="مثال: معدل الالتزام بغسيل الأيدي : 59.62%"
-              className="flex-1 px-3.5 py-2 text-sm text-slate-900 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-            />
-            <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>إضافة مؤشر</span>
-            </button>
-          </form>
         </div>
       </div>
 

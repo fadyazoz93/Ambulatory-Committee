@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Image as ImageIcon,
   X,
@@ -7,9 +7,13 @@ import {
   FileSignature,
   LayoutTemplate,
   Info,
+  BarChart3,
+  Plus,
+  Trash2,
 } from 'lucide-react';
-import { Committee, CommitteeSettings } from '../types/minutes';
+import { Committee, CommitteeSettings, KpiTemplate } from '../types/minutes';
 import { DriveImage, extractGoogleDriveFileId } from '../utils/driveImage';
+import { generateId } from '../utils/months';
 
 interface SettingsSectionProps {
   committee: Committee;
@@ -105,6 +109,8 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
   onChangeSettings,
   onApplyNamesToCurrentMinute,
 }) => {
+  const [newKpiName, setNewKpiName] = useState('');
+
   const updateField = <K extends keyof CommitteeSettings>(
     field: K,
     value: CommitteeSettings[K],
@@ -113,6 +119,33 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
       ...settings,
       [field]: value,
     });
+  };
+
+  const kpiTemplates: KpiTemplate[] = settings.kpiTemplates ?? [];
+
+  const handleAddKpiTemplate = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newKpiName.trim();
+    if (!trimmed) return;
+    updateField('kpiTemplates', [
+      ...kpiTemplates,
+      { id: generateId('kpi'), name: trimmed },
+    ]);
+    setNewKpiName('');
+  };
+
+  const handleRenameKpiTemplate = (id: string, name: string) => {
+    updateField(
+      'kpiTemplates',
+      kpiTemplates.map((k) => (k.id === id ? { ...k, name } : k)),
+    );
+  };
+
+  const handleDeleteKpiTemplate = (id: string) => {
+    updateField(
+      'kpiTemplates',
+      kpiTemplates.filter((k) => k.id !== id),
+    );
   };
 
   const hasRightLogo = settings.rightLogoUrl.trim().length > 0;
@@ -481,6 +514,76 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Block 3: Predefined Performance Indicators ("مؤشرات الأداء الثابتة للجنة") */}
+      <div className="bento-card p-5 sm:p-6 space-y-4">
+        <div className="border-b border-[#E2E8F0] pb-3.5 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-[#0284C7]" aria-hidden="true" />
+              <span>٣. مؤشرات الأداء الثابتة للجنة</span>
+            </h3>
+            <p className="mt-1 text-xs text-slate-500">
+              أضف أسماء مؤشرات الأداء هنا مرة واحدة، ليتم إدخال النسبة المئوية فقط لكل شهر داخل تبويب «٢. الموضوعات والمؤشرات».
+            </p>
+          </div>
+          <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold font-metric bg-[#F1F5F9] text-slate-700">
+            {kpiTemplates.length} مؤشر
+          </span>
+        </div>
+
+        {kpiTemplates.length === 0 ? (
+          <p className="text-xs text-slate-500 bg-[#F8FAFC] border border-dashed border-[#CBD5E1] rounded-xl px-4 py-3">
+            لم تتم إضافة مؤشرات أداء لهذه اللجنة بعد. أضف اسم المؤشر أدناه (مثال: معدل الالتزام بغسيل الأيدي).
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {kpiTemplates.map((tpl, idx) => (
+              <div key={tpl.id} className="flex items-center gap-2">
+                <span className="w-7 text-center font-metric text-xs font-bold text-slate-500 shrink-0">
+                  {idx + 1})
+                </span>
+                <input
+                  type="text"
+                  aria-label={`اسم المؤشر رقم ${idx + 1}`}
+                  value={tpl.name}
+                  onChange={(e) => handleRenameKpiTemplate(tpl.id, e.target.value)}
+                  placeholder="اسم مؤشر الأداء"
+                  className="flex-1 px-3.5 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleDeleteKpiTemplate(tpl.id)}
+                  title="حذف المؤشر من الإعدادات"
+                  className="p-2 text-slate-400 hover:text-[#EF4444] hover:bg-[#FEE2E2]/60 rounded-xl cursor-pointer transition-colors shrink-0"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form
+          onSubmit={handleAddKpiTemplate}
+          className="flex flex-col sm:flex-row gap-2 pt-3 border-t border-[#E2E8F0]"
+        >
+          <input
+            type="text"
+            value={newKpiName}
+            onChange={(e) => setNewKpiName(e.target.value)}
+            placeholder="أدخل اسم المؤشر (مثال: معدل الالتزام بغسيل الأيدي)"
+            className="flex-1 px-3.5 py-2 text-sm text-slate-900 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>إضافة مؤشر</span>
+          </button>
+        </form>
       </div>
     </section>
   );

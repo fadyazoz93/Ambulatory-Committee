@@ -66,13 +66,20 @@ export interface MonthlyMinute {
   accomplishedTopics: TopicItem[];
   notAccomplishedTopics: TopicItem[];
   currentTopics: TopicItem[];
-  /** Performance indicators displayed under "مؤشرات الأداء" in the official minute */
+  /** Performance indicators displayed under "مؤشرات الأداء" in the official minute (legacy free-text) */
   performanceIndicators?: string[];
+  /** Percentage/value entries keyed by KpiTemplate.id configured in CommitteeSettings */
+  performanceIndicatorValues?: Record<string, string>;
   /** Numbered closing recommendations list ("توصيات الاجتماع الشهري") */
   monthlyRecommendations?: string[];
   /** Source topic IDs explicitly skipped/dismissed during previous-month review */
   skippedPreviousTopicIds: string[];
   updatedAt: string;
+}
+
+export interface KpiTemplate {
+  id: string;
+  name: string;
 }
 
 export interface CommitteeSettings {
@@ -100,6 +107,8 @@ export interface CommitteeSettings {
   meetingWeekday?: number | null;
   /** Week occurrence within the month ('last' selects 5th if weekday repeats 5 times, else 4th) */
   meetingWeekOrdinal?: MeetingWeekOrdinal;
+  /** Predefined performance indicator names configured in Settings (values entered per month in Topics) */
+  kpiTemplates?: KpiTemplate[];
 }
 
 export interface MedicalCenter {
