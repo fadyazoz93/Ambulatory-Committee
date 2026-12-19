@@ -10,7 +10,7 @@ import {
 } from '../utils/months';
 import {
   buildDefaultCommitteeSettings,
-  resolveFormattedPerformanceIndicators,
+  resolvePerformanceIndicatorRows,
 } from '../utils/storage';
 import { DriveImage } from '../utils/driveImage';
 
@@ -69,7 +69,7 @@ const SectionHeadingMarker: React.FC = () => (
 );
 
 /**
- * Classic Word double sky-blue rectangular page border with top header.
+ * Clean frameless A4 page wrapper with prominent black header and enlarged logos.
  */
 const WordPageFrame: React.FC<{
   settings: CommitteeSettings;
@@ -80,60 +80,51 @@ const WordPageFrame: React.FC<{
   const headerText = settings.headerLines.trim() || centerName.trim();
   const hasRightLogo = settings.rightLogoUrl.trim().length > 0;
   const hasLeftLogo = settings.leftLogoUrl.trim().length > 0;
-  const primarySingleLogo =
-    hasLeftLogo && !hasRightLogo
-      ? settings.leftLogoUrl
-      : hasRightLogo && !hasLeftLogo
-        ? settings.rightLogoUrl
-        : '';
 
   return (
-    <article className="print-page bg-white border-[1.5px] border-[#00A8E8] p-[3px] w-full max-w-[820px] mx-auto shadow-[0_2px_12px_rgba(15,23,42,0.08)] print:shadow-none text-black flex flex-col">
+    <article className="print-page bg-white border border-slate-200 print:border-0 w-full max-w-[820px] mx-auto shadow-[0_2px_12px_rgba(15,23,42,0.08)] print:shadow-none text-black flex flex-col">
       <div
-        className={`print-page-inner border-[1.5px] border-[#00A8E8] flex-1 flex flex-col ${
+        className={`print-page-inner flex-1 flex flex-col ${
           dense
-            ? 'px-4 py-3 sm:px-6 sm:py-3.5 print:px-5 print:py-3'
-            : 'px-4 py-3.5 sm:px-7 sm:py-4 print:px-6 print:py-3.5'
+            ? 'px-4 py-3 sm:px-6 sm:py-4 print:px-4 print:py-2'
+            : 'px-4 py-4 sm:px-7 sm:py-5 print:px-5 print:py-3'
         } min-h-[820px] sm:min-h-[960px]`}
       >
-        {/* Top Word-style Page Header */}
-        <header className={dense ? 'mb-1.5' : 'mb-2'}>
-          {hasRightLogo && hasLeftLogo ? (
-            <div className="grid grid-cols-[minmax(52px,auto)_1fr_minmax(52px,auto)] items-center gap-3">
-              <div className="flex justify-start">
-                <DriveImage
-                  url={settings.rightLogoUrl}
-                  alt="الشعار الأيمن"
-                  className="h-9 sm:h-10 w-auto max-w-[88px] object-contain"
-                />
+        {/* Prominent Official Header with Enlarged Logos & Bold Black Title */}
+        <header className={dense ? 'mb-2.5' : 'mb-3.5'}>
+          {hasRightLogo || hasLeftLogo ? (
+            <div className="grid grid-cols-[minmax(80px,auto)_1fr_minmax(80px,auto)] sm:grid-cols-[minmax(110px,auto)_1fr_minmax(110px,auto)] items-center gap-3 sm:gap-4">
+              <div className="flex justify-start items-center">
+                {hasRightLogo ? (
+                  <DriveImage
+                    url={settings.rightLogoUrl}
+                    alt="الشعار الأيمن"
+                    className="h-14 sm:h-[72px] print:h-[72px] w-auto max-w-[140px] sm:max-w-[165px] object-contain"
+                  />
+                ) : (
+                  <div className="w-16 sm:w-24 shrink-0" aria-hidden="true" />
+                )}
               </div>
-              <div className="whitespace-pre-line text-center text-[11px] font-bold text-slate-500/85 leading-4">
+
+              <div className="whitespace-pre-line text-center text-base sm:text-xl print:text-[19px] font-extrabold text-black leading-snug">
                 {headerText}
               </div>
-              <div className="flex justify-end">
-                <DriveImage
-                  url={settings.leftLogoUrl}
-                  alt="الشعار الأيسر"
-                  className="h-9 sm:h-10 w-auto max-w-[88px] object-contain"
-                />
+
+              <div className="flex justify-end items-center">
+                {hasLeftLogo ? (
+                  <DriveImage
+                    url={settings.leftLogoUrl}
+                    alt="الشعار الأيسر"
+                    className="h-14 sm:h-[72px] print:h-[72px] w-auto max-w-[140px] sm:max-w-[165px] object-contain"
+                  />
+                ) : (
+                  <div className="w-16 sm:w-24 shrink-0" aria-hidden="true" />
+                )}
               </div>
             </div>
           ) : (
-            <div className="flex items-start justify-between gap-4 min-h-[34px]">
-              <div className="whitespace-pre-line text-center text-[11px] font-bold text-slate-500/85 leading-4 pr-1">
-                {headerText}
-              </div>
-              {primarySingleLogo ? (
-                <div className="shrink-0 pl-1">
-                  <DriveImage
-                    url={primarySingleLogo}
-                    alt="شعار المركز"
-                    className="h-9 sm:h-10 w-auto max-w-[96px] object-contain"
-                  />
-                </div>
-              ) : (
-                <div className="w-10 shrink-0" aria-hidden="true" />
-              )}
+            <div className="whitespace-pre-line text-center text-base sm:text-xl print:text-[19px] font-extrabold text-black leading-snug">
+              {headerText}
             </div>
           )}
         </header>
@@ -173,7 +164,7 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
   );
 
   const performanceIndicators = useMemo(
-    () => resolveFormattedPerformanceIndicators(minute, settings),
+    () => resolvePerformanceIndicatorRows(minute, settings),
     [minute, settings],
   );
 
@@ -366,21 +357,50 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
               )}
             </div>
 
-            {/* Performance Indicators ("مؤشرات الأداء") */}
+            {/* Performance Indicators ("مؤشرات الأداء") — 2-Column Black-Bordered Table */}
             {performanceIndicators.length > 0 && (
-              <div>
-                <div className={`${sectionText} font-bold text-black flex items-center gap-1.5 mb-0.5`}>
+              <div className="space-y-1">
+                <div className={`${sectionText} font-bold text-black flex items-center gap-1.5`}>
                   <SectionHeadingMarker />
                   <span>مؤشرات الأداء:</span>
                 </div>
-                <ol className={`pr-5 space-y-0 ${tableText} text-black`}>
-                  {performanceIndicators.map((indicator, idx) => (
-                    <li key={idx} className="flex items-start gap-1.5">
-                      <span className="font-mono-num shrink-0">{idx + 1})</span>
-                      <span>{indicator}</span>
-                    </li>
-                  ))}
-                </ol>
+                <div className="overflow-x-auto">
+                  <table
+                    className={`w-full min-w-[380px] sm:min-w-0 print:min-w-0 table-fixed border-collapse border border-black ${tableText} text-black bg-white`}
+                  >
+                    <colgroup>
+                      <col className="w-[78%]" />
+                      <col className="w-[22%]" />
+                    </colgroup>
+                    <thead>
+                      <tr className="bg-white font-bold text-black text-center">
+                        <th className={`border border-black ${cellPad} align-middle`}>
+                          اسم المؤشر
+                        </th>
+                        <th className={`border border-black ${cellPad} align-middle`}>
+                          النسبة
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {performanceIndicators.map((indicator, idx) => (
+                        <tr key={idx} className="bg-white">
+                          <td
+                            className={`border border-black ${cellPad} text-right align-middle break-words`}
+                          >
+                            {indicator.name}
+                          </td>
+                          <td
+                            dir="ltr"
+                            className={`border border-black ${cellPad} text-center align-middle font-bold font-mono-num whitespace-nowrap`}
+                          >
+                            {indicator.value}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 

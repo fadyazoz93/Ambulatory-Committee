@@ -151,14 +151,19 @@ export function extractLegacyKpiValue(
   return '';
 }
 
+export interface ResolvedPerformanceIndicator {
+  name: string;
+  value: string;
+}
+
 /**
- * Resolves all printable performance indicator lines ("اسم المؤشر : النسبة%") combining
- * Settings templates + per-month percentage values + any legacy free-text entries.
+ * Resolves all printable performance indicators as structured `{ name, value }` rows
+ * combining Settings templates + per-month percentage values + any legacy free-text entries.
  */
-export function resolveFormattedPerformanceIndicators(
+export function resolvePerformanceIndicatorRows(
   minute: MonthlyMinute,
   settings: CommitteeSettings,
-): string[] {
+): ResolvedPerformanceIndicator[] {
   const templates = (settings.kpiTemplates ?? []).filter(
     (t) => t.name.trim().length > 0,
   );
@@ -168,13 +173,12 @@ export function resolveFormattedPerformanceIndicators(
     .filter(Boolean);
 
   const matchedLegacyIndices = new Set<number>();
-  const resolved: string[] = [];
+  const rows: ResolvedPerformanceIndicator[] = [];
 
   for (const tpl of templates) {
     const cleanName = tpl.name.trim();
     let rawVal = (valuesMap[tpl.id] ?? '').trim();
 
-    // Check if there is a legacy entry with this exact template name
     const legacyMatchIdx = legacyList.findIndex((entry) => {
       const colonIdx = entry.indexOf(':');
       if (colonIdx === -1) return false;
@@ -190,18 +194,43 @@ export function resolveFormattedPerformanceIndicators(
     }
 
     if (rawVal) {
-      resolved.push(`${cleanName} : ${formatKpiPercentage(rawVal)}`);
+      rows.push({
+        name: cleanName,
+        value: formatKpiPercentage(rawVal),
+      });
     }
   }
 
   // Keep any unmatched legacy free-text entries so historical minutes never lose data
   legacyList.forEach((entry, idx) => {
     if (!matchedLegacyIndices.has(idx)) {
-      resolved.push(entry);
+      const colonIdx = entry.lastIndexOf(':');
+      if (colonIdx !== -1) {
+        const namePart = entry.slice(0, colonIdx).trim();
+        const valPart = entry.slice(colonIdx + 1).trim();
+        rows.push({
+          name: namePart || entry,
+          value: valPart ? formatKpiPercentage(valPart) : '—',
+        });
+      } else {
+        rows.push({ name: entry, value: '—' });
+      }
     }
   });
 
-  return resolved;
+  return rows;
+}
+
+/**
+ * Resolves all printable performance indicator lines ("اسم المؤشر : النسبة%").
+ */
+export function resolveFormattedPerformanceIndicators(
+  minute: MonthlyMinute,
+  settings: CommitteeSettings,
+): string[] {
+  return resolvePerformanceIndicatorRows(minute, settings).map((row) =>
+    row.value && row.value !== '—' ? `${row.name} : ${row.value}` : row.name,
+  );
 }
 
 export function normalizeAppDataState(parsed: Partial<AppDataState>): AppDataState {

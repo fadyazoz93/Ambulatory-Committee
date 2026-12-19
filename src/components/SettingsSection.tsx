@@ -177,7 +177,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
         </button>
       </div>
 
-      {/* Live Preview matching the Single-Page Word Frame */}
+      {/* Live Preview matching the Frameless Official Minute */}
       <div className="bento-card p-5 sm:p-6 space-y-3.5">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
@@ -186,32 +186,31 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
           </h3>
         </div>
 
-        <div className="bg-white border-[1.5px] border-[#00A8E8] p-[3px]">
-          <div className="border-[1.5px] border-[#00A8E8] p-4 sm:p-6 space-y-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5 shadow-[0_1px_4px_rgba(15,23,42,0.04)]">
             {/* Header Preview */}
-            <div className="grid grid-cols-[minmax(56px,auto)_1fr_minmax(56px,auto)] sm:grid-cols-[minmax(80px,auto)_1fr_minmax(80px,auto)] items-center gap-2.5 sm:gap-4 min-h-[52px]">
+            <div className="grid grid-cols-[minmax(76px,auto)_1fr_minmax(76px,auto)] sm:grid-cols-[minmax(110px,auto)_1fr_minmax(110px,auto)] items-center gap-3 sm:gap-4 min-h-[68px]">
               <div className="flex justify-start shrink-0">
                 {hasRightLogo ? (
                   <DriveImage
                     url={settings.rightLogoUrl}
                     alt="الشعار الأيمن"
-                    className="h-11 sm:h-12 w-auto max-w-[90px] object-contain"
+                    className="h-14 sm:h-[72px] w-auto max-w-[140px] sm:max-w-[160px] object-contain"
                     showErrorHint
                   />
                 ) : (
-                  <div className="h-10 w-14 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
-                    <ImageIcon className="w-3 h-3 mb-0.5" aria-hidden="true" />
+                  <div className="h-12 w-16 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
+                    <ImageIcon className="w-3.5 h-3.5 mb-0.5" aria-hidden="true" />
                     <span>لوجو</span>
                   </div>
                 )}
               </div>
 
-              <div className="min-w-0 text-center space-y-0.5">
-                <div className="whitespace-pre-line text-xs font-bold text-slate-500 leading-4">
+              <div className="min-w-0 text-center space-y-1">
+                <div className="whitespace-pre-line text-base sm:text-xl font-extrabold text-black leading-snug">
                   {settings.headerLines.trim() ||
                     'أدخل نص الترويسة (Header) ليظهر هنا أعلى المحضر'}
                 </div>
-                <div className="pt-1 text-sm font-bold text-black">
+                <div className="pt-0.5 text-sm font-bold text-black">
                   {committee.name}
                 </div>
               </div>
@@ -221,12 +220,12 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                   <DriveImage
                     url={settings.leftLogoUrl}
                     alt="الشعار الأيسر"
-                    className="h-11 sm:h-12 w-auto max-w-[90px] object-contain"
+                    className="h-14 sm:h-[72px] w-auto max-w-[140px] sm:max-w-[160px] object-contain"
                     showErrorHint
                   />
                 ) : (
-                  <div className="h-10 w-14 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
-                    <ImageIcon className="w-3 h-3 mb-0.5" aria-hidden="true" />
+                  <div className="h-12 w-16 border border-dashed border-slate-300 bg-slate-50 rounded-lg flex flex-col items-center justify-center text-[9px] text-slate-400">
+                    <ImageIcon className="w-3.5 h-3.5 mb-0.5" aria-hidden="true" />
                     <span>لوجو</span>
                   </div>
                 )}
@@ -288,7 +287,6 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                 )}
               </div>
             </div>
-          </div>
         </div>
       </div>
 
