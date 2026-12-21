@@ -1,9 +1,19 @@
-import React, { useState } from 'react';
-import { UserPlus, Trash2, Copy, Pencil, Check, X, Calendar } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  UserPlus,
+  Trash2,
+  Copy,
+  Pencil,
+  Check,
+  X,
+  Calendar,
+  Loader2,
+} from 'lucide-react';
 import {
   Committee,
   CommitteeMember,
   MeetingInvitation,
+  MinuteSummary,
   MonthlyMinute,
 } from '../types/minutes';
 import {
@@ -20,20 +30,23 @@ interface MembersSectionProps {
   committee: Committee;
   minute: MonthlyMinute;
   previousMonthKey: string | null;
-  hasPreviousMembers: boolean;
+  availableMonthSummaries: MinuteSummary[];
   onChangeInvitation: (updated: MeetingInvitation) => void;
   onChangeMembers: (members: CommitteeMember[]) => void;
-  onImportFromPreviousMonth: () => void;
+  onImportMembersFromMonth: (
+    sourceMonthKey: string,
+    mode: 'replace' | 'merge',
+  ) => Promise<void> | void;
 }
 
 export const MembersSection: React.FC<MembersSectionProps> = ({
   committee,
   minute,
   previousMonthKey,
-  hasPreviousMembers,
+  availableMonthSummaries,
   onChangeInvitation,
   onChangeMembers,
-  onImportFromPreviousMonth,
+  onImportMembersFromMonth,
 }) => {
   const { invitation, members, monthKey } = minute;
 
@@ -43,6 +56,47 @@ export const MembersSection: React.FC<MembersSectionProps> = ({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<CommitteeMember | null>(null);
+
+  const importableMonths = useMemo(
+    () =>
+      availableMonthSummaries.filter(
+        (s) => s.monthKey !== monthKey && s.membersCount > 0,
+      ),
+    [availableMonthSummaries, monthKey],
+  );
+
+  const defaultImportMonth = useMemo(() => {
+    if (
+      previousMonthKey &&
+      importableMonths.some((s) => s.monthKey === previousMonthKey)
+    ) {
+      return previousMonthKey;
+    }
+    return importableMonths[0]?.monthKey ?? '';
+  }, [importableMonths, previousMonthKey]);
+
+  const [selectedImportMonth, setSelectedImportMonth] = useState(defaultImportMonth);
+  const [importMode, setImportMode] = useState<'replace' | 'merge'>('replace');
+  const [isImporting, setIsImporting] = useState(false);
+
+  useEffect(() => {
+    if (!importableMonths.some((s) => s.monthKey === selectedImportMonth)) {
+      setSelectedImportMonth(defaultImportMonth);
+    }
+  }, [defaultImportMonth, importableMonths, selectedImportMonth]);
+
+  const handleTriggerImport = async () => {
+    if (!selectedImportMonth || isImporting) return;
+    setIsImporting(true);
+    try {
+      await onImportMembersFromMonth(
+        selectedImportMonth,
+        members.length > 0 ? importMode : 'replace',
+      );
+    } finally {
+      setIsImporting(false);
+    }
+  };
 
   const autoMeetingNumber = formatMeetingNumberArabic(monthKey);
   const scheduledDate = calculateScheduledMeetingDate(
@@ -211,9 +265,9 @@ export const MembersSection: React.FC<MembersSectionProps> = ({
         </p>
       </div>
 
-      {/* Members Header & Import Previous */}
-      <div className="bento-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+      {/* Members Header & Import From Any Month */}
+      <div className="bento-card p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="text-base sm:text-lg font-bold text-slate-900">
             أعضاء اللجنة الحاضرون (الاسم · الوظيفة · التوقيع)
           </h2>
@@ -222,18 +276,57 @@ export const MembersSection: React.FC<MembersSectionProps> = ({
           </span>
         </div>
 
-        {hasPreviousMembers && previousMonthKey && (
-          <button
-            type="button"
-            onClick={onImportFromPreviousMonth}
-            className="group inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] rounded-xl transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
-          >
-            <Copy
-              className="w-3.5 h-3.5 text-slate-500 group-hover:text-[#0D9488] nav-icon-interactive"
-              aria-hidden="true"
-            />
-            <span>استيراد أعضاء {formatMonthKeyArabic(previousMonthKey)}</span>
-          </button>
+        {importableMonths.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="import-members-month" className="sr-only">
+              اختر الشهر للاستيراد منه
+            </label>
+            <select
+              id="import-members-month"
+              value={selectedImportMonth}
+              onChange={(e) => setSelectedImportMonth(e.target.value)}
+              disabled={isImporting}
+              className="min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-800 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488] cursor-pointer"
+            >
+              {importableMonths.map((item) => (
+                <option key={item.id} value={item.monthKey}>
+                  {formatMonthKeyArabic(item.monthKey)} ({item.membersCount} عضو)
+                </option>
+              ))}
+            </select>
+
+            {members.length > 0 && (
+              <select
+                aria-label="طريقة الاستيراد"
+                value={importMode}
+                onChange={(e) =>
+                  setImportMode(e.target.value as 'replace' | 'merge')
+                }
+                disabled={isImporting}
+                className="min-h-[38px] px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:border-[#0D9488] cursor-pointer"
+              >
+                <option value="replace">استبدال القائمة</option>
+                <option value="merge">دمج بدون تكرار</option>
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleTriggerImport()}
+              disabled={!selectedImportMonth || isImporting}
+              className="group inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isImporting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0D9488]" aria-hidden="true" />
+              ) : (
+                <Copy
+                  className="w-3.5 h-3.5 text-slate-500 group-hover:text-[#0D9488] nav-icon-interactive"
+                  aria-hidden="true"
+                />
+              )}
+              <span>{isImporting ? 'جارٍ الاستيراد...' : 'استيراد الأعضاء'}</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -313,7 +406,7 @@ export const MembersSection: React.FC<MembersSectionProps> = ({
               لم يتم تسجيل أعضاء للجنة في هذا المحضر بعد
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              أضف أعضاء اللجنة من النموذج أعلاه أو استورد قائمة الشهر السابق.
+              أضف أعضاء اللجنة من النموذج أعلاه أو استورد قائمة الأعضاء من أي شهر آخر.
             </p>
           </div>
         ) : (

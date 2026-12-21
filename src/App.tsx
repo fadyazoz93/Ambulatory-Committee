@@ -1450,18 +1450,73 @@ export default function App() {
     updateActiveMinute((m) => ({ ...m, members }));
   };
 
-  const handleImportMembersFromPrevious = () => {
-    if (!previousMinute) return;
-    const copied: CommitteeMember[] = previousMinute.members.map((m) => ({
+  const handleImportMembersFromMonth = async (
+    sourceMonthKey: string,
+    mode: 'replace' | 'merge',
+  ) => {
+    if (!activeCommittee || !activeMinute) return;
+
+    let sourceMinute = committeeMinutes.find((m) => m.monthKey === sourceMonthKey);
+
+    // Lazy-fetch the selected month from Turso if not already cached in memory
+    if (!sourceMinute && storageModeRef.current === 'turso') {
+      try {
+        const res = await fetchTursoMinutesWindow(
+          activeCommittee.id,
+          sourceMonthKey,
+          false,
+        );
+        const fetched = res.minutes ?? [];
+        if (fetched.length > 0) {
+          setData((prev) => ({
+            ...prev,
+            minutes: mergeMinutesLists(prev.minutes, fetched),
+          }));
+          sourceMinute = fetched.find((m) => m.monthKey === sourceMonthKey);
+        }
+      } catch {
+        showToast('تعذر تحميل محضر الشهر المحدد من قاعدة البيانات');
+        return;
+      }
+    }
+
+    if (!sourceMinute || sourceMinute.members.length === 0) {
+      showToast('لا يوجد أعضاء مسجلون في محضر الشهر المحدد');
+      return;
+    }
+
+    const copied: CommitteeMember[] = sourceMinute.members.map((m) => ({
       ...m,
       id: generateId('mem'),
       attendance: 'present',
       notes: '',
     }));
+
+    const sourceLabel = formatMonthKeyArabic(sourceMinute.monthKey);
+
+    if (mode === 'merge') {
+      const existingNames = new Set(
+        activeMinute.members.map((m) => m.name.trim().toLowerCase()),
+      );
+      const uniqueToAdd = copied.filter(
+        (m) => !existingNames.has(m.name.trim().toLowerCase()),
+      );
+      if (uniqueToAdd.length === 0) {
+        showToast(`جميع أعضاء ${sourceLabel} موجودون بالفعل في القائمة الحالية`);
+        return;
+      }
+      updateActiveMinute((m) => ({
+        ...m,
+        members: [...m.members, ...uniqueToAdd],
+      }));
+      showToast(
+        `تمت إضافة ${uniqueToAdd.length} أعضاء جدد من محضر ${sourceLabel}`,
+      );
+      return;
+    }
+
     updateActiveMinute((m) => ({ ...m, members: copied }));
-    showToast(
-      `تم استيراد ${copied.length} أعضاء من محضر ${formatMonthKeyArabic(previousMinute.monthKey)}`,
-    );
+    showToast(`تم استيراد ${copied.length} أعضاء من محضر ${sourceLabel}`);
   };
 
   const getListKey = (category: TopicCategory) => {
@@ -2080,12 +2135,10 @@ export default function App() {
               committee={activeCommittee}
               minute={activeMinute}
               previousMonthKey={previousMinute?.monthKey ?? null}
-              hasPreviousMembers={
-                previousMinute !== null && previousMinute.members.length > 0
-              }
+              availableMonthSummaries={activeCommitteeSummaries}
               onChangeInvitation={handleChangeInvitation}
               onChangeMembers={handleChangeMembers}
-              onImportFromPreviousMonth={handleImportMembersFromPrevious}
+              onImportMembersFromMonth={handleImportMembersFromMonth}
             />
           )}
 
