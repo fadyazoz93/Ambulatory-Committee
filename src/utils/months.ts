@@ -4,6 +4,7 @@ import {
   MeetingWeekOrdinal,
   MonthlyMinute,
   PreviousMonthCandidate,
+  TopicItem,
 } from '../types/minutes';
 
 export const ARABIC_MONTHS: { value: string; label: string }[] = [
@@ -250,9 +251,60 @@ export function findPreviousMinute(
 }
 
 /**
+ * Normalizes an Arabic/English topic title for reliable duplicate detection.
+ */
+export function normalizeTopicKey(topicText: string): string {
+  return (topicText || '')
+    .trim()
+    .replace(/[\u064B-\u065F\u0670]/g, '') // strip Arabic diacritics
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+/**
+ * Removes duplicate TopicItem entries (same normalized topic title), keeping the
+ * first occurrence (and preserving the richer record if a duplicate has details).
+ */
+export function deduplicateTopics(topics: TopicItem[]): TopicItem[] {
+  const result: TopicItem[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const item of topics) {
+    const key = normalizeTopicKey(item.topic);
+    if (!key) {
+      result.push(item);
+      continue;
+    }
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, result.length);
+      result.push(item);
+    } else {
+      const existing = result[existingIdx];
+      const existingScore =
+        (existing.recommendations && existing.recommendations !== '—' ? 1 : 0) +
+        (existing.executionOwner && existing.executionOwner !== '—' ? 1 : 0) +
+        (existing.followupOwner && existing.followupOwner !== '—' ? 1 : 0);
+      const incomingScore =
+        (item.recommendations && item.recommendations !== '—' ? 1 : 0) +
+        (item.executionOwner && item.executionOwner !== '—' ? 1 : 0) +
+        (item.followupOwner && item.followupOwner !== '—' ? 1 : 0);
+      if (incomingScore > existingScore) {
+        result[existingIdx] = item;
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
  * Builds the list of reviewable previous-month topics for the current month.
  * Includes both previous month's "currentTopics" and its "notAccomplishedTopics"
- * (because unresolved items remain actionable until accomplished).
+ * (deduplicated by normalized topic title so the same topic never appears twice).
  */
 export function buildPreviousMonthCandidates(
   currentMinute: MonthlyMinute,
@@ -260,17 +312,38 @@ export function buildPreviousMonthCandidates(
 ): PreviousMonthCandidate[] {
   if (!previousMinute) return [];
 
-  const sources: { topic: PreviousMonthCandidate['sourceTopic']; origin: 'current' | 'not_accomplished' }[] = [
-    ...previousMinute.currentTopics.map((topic) => ({ topic, origin: 'current' as const })),
+  const rawSources: {
+    topic: PreviousMonthCandidate['sourceTopic'];
+    origin: 'current' | 'not_accomplished';
+  }[] = [
+    ...previousMinute.currentTopics.map((topic) => ({
+      topic,
+      origin: 'current' as const,
+    })),
     ...previousMinute.notAccomplishedTopics.map((topic) => ({
       topic,
       origin: 'not_accomplished' as const,
     })),
   ];
 
+  // Deduplicate by topic id and normalized topic title
+  const seenKeys = new Set<string>();
+  const sources: typeof rawSources = [];
+  for (const entry of rawSources) {
+    const key = normalizeTopicKey(entry.topic.topic);
+    if (!key) continue;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    sources.push(entry);
+  }
+
   return sources.map(({ topic, origin }) => {
+    const topicKey = normalizeTopicKey(topic.topic);
+
     const inAccomplished = currentMinute.accomplishedTopics.find(
-      (t) => t.sourceTopicId === topic.id,
+      (t) =>
+        t.sourceTopicId === topic.id ||
+        (topicKey && normalizeTopicKey(t.topic) === topicKey),
     );
     if (inAccomplished) {
       return {
@@ -283,7 +356,9 @@ export function buildPreviousMonthCandidates(
     }
 
     const inNotAccomplished = currentMinute.notAccomplishedTopics.find(
-      (t) => t.sourceTopicId === topic.id,
+      (t) =>
+        t.sourceTopicId === topic.id ||
+        (topicKey && normalizeTopicKey(t.topic) === topicKey),
     );
     if (inNotAccomplished) {
       return {

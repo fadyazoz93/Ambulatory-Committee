@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { Printer, Download } from 'lucide-react';
 import { Committee, CommitteeSettings, MonthlyMinute, TopicItem } from '../types/minutes';
 import {
+  deduplicateTopics,
   formatMeetingNumberArabic,
   formatMonthKeyArabic,
   formatSlashDate,
@@ -154,12 +155,15 @@ export const OfficialPrintView: React.FC<OfficialPrintViewProps> = ({
   const slashDate = formatSlashDate(minute.invitation.date);
 
   const displayTopics: TopicItem[] = useMemo(
-    () => minute.currentTopics,
+    () => deduplicateTopics(minute.currentTopics),
     [minute.currentTopics],
   );
 
   const notAccomplishedTopics: TopicItem[] = useMemo(
-    () => minute.notAccomplishedTopics.filter((t) => t.topic.trim().length > 0),
+    () =>
+      deduplicateTopics(
+        minute.notAccomplishedTopics.filter((t) => t.topic.trim().length > 0),
+      ),
     [minute.notAccomplishedTopics],
   );
 

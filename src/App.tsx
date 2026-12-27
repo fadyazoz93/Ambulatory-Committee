@@ -34,6 +34,7 @@ import {
   buildPreviousMonthCandidates,
   calculateScheduledMeetingDate,
   createEmptyMinute,
+  deduplicateTopics,
   findPreviousMinute,
   formatArabicDate,
   formatMeetingNumberArabic,
@@ -42,6 +43,7 @@ import {
   getArabicWeekday,
   getNextMonthKey,
   getPreviousMonthKey,
+  normalizeTopicKey,
 } from './utils/months';
 import {
   buildDefaultCommitteeSettings,
@@ -560,6 +562,27 @@ export default function App() {
         : [],
     [activeMinute],
   );
+
+  const ownerSuggestions = useMemo(() => {
+    if (!activeMinute) return [];
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (raw: string | undefined) => {
+      const clean = (raw ?? '').trim();
+      if (!clean || clean === '—') return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(clean);
+    };
+    for (const m of activeMinute.members) {
+      pushUnique(m.name);
+    }
+    for (const m of activeMinute.members) {
+      pushUnique(m.department);
+    }
+    return list;
+  }, [activeMinute]);
 
   const handleLoginCenter = async (
     centerId: string,
@@ -1526,6 +1549,17 @@ export default function App() {
   };
 
   const handleAddTopic = (item: TopicItem) => {
+    const newKey = normalizeTopicKey(item.topic);
+    if (
+      activeMinute &&
+      newKey &&
+      activeMinute.currentTopics.some(
+        (existing) => normalizeTopicKey(existing.topic) === newKey,
+      )
+    ) {
+      showToast('هذا الموضوع مضاف بالفعل في هذا المحضر');
+      return;
+    }
     updateActiveMinute((m) => ({
       ...m,
       currentTopics: [...m.currentTopics, item],
@@ -1551,14 +1585,62 @@ export default function App() {
     showToast('تم حذف الموضوع من المحضر');
   };
 
+  const handleDeduplicateTopics = () => {
+    if (!activeMinute) return;
+    const beforeCount =
+      activeMinute.currentTopics.length +
+      activeMinute.notAccomplishedTopics.length +
+      activeMinute.accomplishedTopics.length;
+
+    const cleanedCurrent = deduplicateTopics(activeMinute.currentTopics);
+    const cleanedNotAccomplished = deduplicateTopics(activeMinute.notAccomplishedTopics);
+    const cleanedAccomplished = deduplicateTopics(activeMinute.accomplishedTopics);
+
+    const afterCount =
+      cleanedCurrent.length +
+      cleanedNotAccomplished.length +
+      cleanedAccomplished.length;
+    const removed = beforeCount - afterCount;
+
+    if (removed <= 0) {
+      showToast('لا توجد موضوعات مكررة في هذا المحضر');
+      return;
+    }
+
+    updateActiveMinute((m) => ({
+      ...m,
+      currentTopics: cleanedCurrent,
+      notAccomplishedTopics: cleanedNotAccomplished,
+      accomplishedTopics: cleanedAccomplished,
+    }));
+    showToast(`تم حذف ${removed} ${removed === 1 ? 'موضوع مكرر' : 'موضوعات مكررة'} بنجاح`);
+  };
+
   const handleImportTopicsFromPrevious = () => {
-    if (!previousMinute) return;
-    const prevPool =
+    if (!previousMinute || !activeMinute) return;
+    const rawPool =
       previousMinute.currentTopics.length > 0
         ? previousMinute.currentTopics
         : [...previousMinute.notAccomplishedTopics, ...previousMinute.accomplishedTopics];
+    const prevPool = deduplicateTopics(rawPool);
     if (prevPool.length === 0) return;
-    const cloned: TopicItem[] = prevPool.map((t) => ({
+
+    const existingKeys = new Set(
+      activeMinute.currentTopics.map((t) => normalizeTopicKey(t.topic)),
+    );
+    const freshTopics = prevPool.filter((t) => {
+      const key = normalizeTopicKey(t.topic);
+      return key && !existingKeys.has(key);
+    });
+
+    if (freshTopics.length === 0) {
+      showToast(
+        `جميع موضوعات ${formatMonthKeyArabic(previousMinute.monthKey)} موجودة بالفعل في هذا المحضر`,
+      );
+      return;
+    }
+
+    const cloned: TopicItem[] = freshTopics.map((t) => ({
       ...t,
       id: generateId('top'),
     }));
@@ -1567,7 +1649,7 @@ export default function App() {
       currentTopics: [...m.currentTopics, ...cloned],
     }));
     showToast(
-      `تم استيراد ${cloned.length} موضوعات من محضر ${formatMonthKeyArabic(previousMinute.monthKey)}`,
+      `تم استيراد ${cloned.length} موضوعات جديدة من محضر ${formatMonthKeyArabic(previousMinute.monthKey)}`,
     );
   };
 
@@ -1576,12 +1658,18 @@ export default function App() {
     target: 'accomplished' | 'not_accomplished' | 'pending',
   ) => {
     const src = candidate.sourceTopic;
+    const srcKey = normalizeTopicKey(src.topic);
+
     updateActiveMinute((m) => {
-      const cleanedAccomplished = m.accomplishedTopics.filter(
-        (t) => t.sourceTopicId !== src.id,
+      const isSameSource = (t: TopicItem) =>
+        t.sourceTopicId === src.id ||
+        (srcKey.length > 0 && normalizeTopicKey(t.topic) === srcKey);
+
+      const cleanedAccomplished = deduplicateTopics(
+        m.accomplishedTopics.filter((t) => !isSameSource(t)),
       );
-      const cleanedNotAccomplished = m.notAccomplishedTopics.filter(
-        (t) => t.sourceTopicId !== src.id,
+      const cleanedNotAccomplished = deduplicateTopics(
+        m.notAccomplishedTopics.filter((t) => !isSameSource(t)),
       );
       const cleanedSkipped = (m.skippedPreviousTopicIds ?? []).filter(
         (id) => id !== src.id,
@@ -1787,7 +1875,27 @@ export default function App() {
   ) => {
     if (!activeMinute || topics.length === 0) return;
     const targetKey = getListKey(targetCategory);
-    const cloned: TopicItem[] = topics.map((t) => ({
+    const existingKeys = new Set(
+      activeMinute[targetKey].map((t) => normalizeTopicKey(t.topic)),
+    );
+    const uniqueIncoming = deduplicateTopics(topics).filter((t) => {
+      const key = normalizeTopicKey(t.topic);
+      return key && !existingKeys.has(key);
+    });
+
+    const targetLabel =
+      targetCategory === 'accomplished'
+        ? 'ما تم إنجازه'
+        : targetCategory === 'not_accomplished'
+          ? 'ما لم يتم إنجازه'
+          : 'موضوعات الاجتماع';
+
+    if (uniqueIncoming.length === 0) {
+      showToast(`جميع الموضوعات المختارة موجودة بالفعل في «${targetLabel}»`);
+      return;
+    }
+
+    const cloned: TopicItem[] = uniqueIncoming.map((t) => ({
       id: generateId('top'),
       topic: t.topic,
       recommendations: t.recommendations,
@@ -1802,17 +1910,10 @@ export default function App() {
       [targetKey]: [...m[targetKey], ...cloned],
     }));
 
-    const targetLabel =
-      targetCategory === 'accomplished'
-        ? 'ما تم إنجازه'
-        : targetCategory === 'not_accomplished'
-          ? 'ما لم يتم إنجازه'
-          : 'موضوعات الاجتماع';
-
     showToast(
-      topics.length === 1
+      cloned.length === 1
         ? `تم إدراج الموضوع في «${targetLabel}» بمحضر ${formatMonthKeyArabic(activeMinute.monthKey)}`
-        : `تم إدراج ${topics.length} موضوعات في «${targetLabel}» بمحضر ${formatMonthKeyArabic(activeMinute.monthKey)}`,
+        : `تم إدراج ${cloned.length} موضوعات في «${targetLabel}» بمحضر ${formatMonthKeyArabic(activeMinute.monthKey)}`,
     );
   };
 
@@ -2148,7 +2249,7 @@ export default function App() {
               kpiTemplates={activeCommitteeSettings.kpiTemplates ?? []}
               performanceIndicators={activeMinute.performanceIndicators ?? []}
               performanceIndicatorValues={activeMinute.performanceIndicatorValues ?? {}}
-              memberNames={memberNames}
+              memberNames={ownerSuggestions}
               previousMinute={previousMinute}
               isExactPreviousMonth={isExactPreviousMonth}
               previousCandidates={previousCandidates}
@@ -2156,6 +2257,7 @@ export default function App() {
               onAddTopic={handleAddTopic}
               onUpdateTopic={handleUpdateTopic}
               onDeleteTopic={handleDeleteTopic}
+              onDeduplicateTopics={handleDeduplicateTopics}
               onImportTopicsFromPrevious={handleImportTopicsFromPrevious}
               onChangePerformanceIndicatorValue={(templateId, templateName, value) =>
                 updateActiveMinute((m) => {
@@ -2208,7 +2310,7 @@ export default function App() {
               minutes={centerMinutes}
               activeCommitteeId={activeCommittee.id}
               activeMinute={activeMinute}
-              memberNames={memberNames}
+              memberNames={ownerSuggestions}
               onOpenMinute={handleOpenArchivedMinute}
               onUpdateArchivedInvitation={handleUpdateArchivedInvitation}
               onUpdateArchivedTopic={handleUpdateArchivedTopic}

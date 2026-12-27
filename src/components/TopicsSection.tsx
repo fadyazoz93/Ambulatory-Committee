@@ -19,9 +19,14 @@ import {
   PreviousMonthCandidate,
   TopicItem,
 } from '../types/minutes';
-import { formatMonthKeyArabic, generateId } from '../utils/months';
+import {
+  deduplicateTopics,
+  formatMonthKeyArabic,
+  generateId,
+} from '../utils/months';
 import { extractLegacyKpiValue, formatKpiPercentage } from '../utils/storage';
 import { AnimatedStatusCheck, StatusBadge } from './MedicalIcons';
+import { MultiPersonInput } from './MultiPersonInput';
 
 interface TopicsSectionProps {
   topics: TopicItem[];
@@ -39,6 +44,7 @@ interface TopicsSectionProps {
   onAddTopic: (item: TopicItem) => void;
   onUpdateTopic: (item: TopicItem) => void;
   onDeleteTopic: (topicId: string) => void;
+  onDeduplicateTopics: () => void;
   onImportTopicsFromPrevious: () => void;
   onChangePerformanceIndicatorValue: (
     templateId: string,
@@ -73,6 +79,7 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
   onAddTopic,
   onUpdateTopic,
   onDeleteTopic,
+  onDeduplicateTopics,
   onImportTopicsFromPrevious,
   onChangePerformanceIndicatorValue,
   onChangePerformanceIndicators,
@@ -80,6 +87,11 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [modalState, setModalState] = useState<TopicFormState | null>(null);
+
+  const duplicateTopicsCount = useMemo(
+    () => topics.length - deduplicateTopics(topics).length,
+    [topics],
+  );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -354,6 +366,13 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
                   label={`${topics.length} موضوع`}
                   withIcon={false}
                 />
+                {duplicateTopicsCount > 0 && (
+                  <StatusBadge
+                    tone="warning"
+                    label={`مكرر: ${duplicateTopicsCount}`}
+                    withIcon={false}
+                  />
+                )}
               </div>
               <p className="mt-1 text-xs text-slate-600">
                 تظهر عناوين الموضوعات كقائمة مرقمة أعلى المحضر، ثم بكامل تفاصيلها في جدول «الموضوعات والتوصيات» ذي الأعمدة الخمسة.
@@ -362,6 +381,17 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {duplicateTopicsCount > 0 && (
+              <button
+                type="button"
+                onClick={onDeduplicateTopics}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#B45309] bg-[#FEF3C7] border border-[#F59E0B]/40 hover:bg-[#FDE68A] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>حذف المكرر ({duplicateTopicsCount})</span>
+              </button>
+            )}
+
             {hasPreviousTopics && previousMonthLabel && (
               <button
                 type="button"
@@ -784,74 +814,51 @@ export const TopicsSection: React.FC<TopicsSectionProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
-                <div>
-                  <label
-                    htmlFor="modal-exec"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    المسؤول عن التنفيذ
-                  </label>
-                  <input
-                    id="modal-exec"
-                    type="text"
-                    list="member-suggestions-topics"
-                    value={modalState.executionOwner}
-                    onChange={(e) =>
-                      setModalState({ ...modalState, executionOwner: e.target.value })
-                    }
-                    placeholder="مثال: المدير المالي / مدير المركز"
-                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-                  />
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <MultiPersonInput
+                  id="modal-exec"
+                  label="المسؤول عن التنفيذ"
+                  value={modalState.executionOwner}
+                  suggestions={memberNames}
+                  placeholder="مثال: المدير المالي أو اسم العضو"
+                  onChange={(nextVal) =>
+                    setModalState({ ...modalState, executionOwner: nextVal })
+                  }
+                />
 
-                <div>
-                  <label
-                    htmlFor="modal-timeframe"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    المدة الزمنية
-                  </label>
-                  <input
-                    id="modal-timeframe"
-                    type="text"
-                    list="timeframe-presets-list"
-                    value={modalState.timeframe}
-                    onChange={(e) =>
-                      setModalState({ ...modalState, timeframe: e.target.value })
-                    }
-                    placeholder="خلال الاجتماع / شهر"
-                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-                  />
-                  <datalist id="timeframe-presets-list">
-                    {TIMEFRAME_PRESETS.map((tf) => (
-                      <option key={tf} value={tf} />
-                    ))}
-                  </datalist>
-                </div>
+                <MultiPersonInput
+                  id="modal-follow"
+                  label="مسؤول متابعة التنفيذ / وسيلة المتابعة"
+                  value={modalState.followupOwner}
+                  suggestions={memberNames}
+                  placeholder="مثال: مشرف مكافحة العدوى أو خلال المرور"
+                  onChange={(nextVal) =>
+                    setModalState({ ...modalState, followupOwner: nextVal })
+                  }
+                />
+              </div>
 
-                <div>
-                  <label
-                    htmlFor="modal-follow"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    وسيلة المتابعة
-                  </label>
-                  <input
-                    id="modal-follow"
-                    type="text"
-                    value={modalState.followupOwner}
-                    onChange={(e) =>
-                      setModalState({ ...modalState, followupOwner: e.target.value })
-                    }
-                    placeholder="مثال: خلال المرور / سجل التوقيعات"
-                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
-                  />
-                </div>
-
-                <datalist id="member-suggestions-topics">
-                  {memberNames.map((n) => (
-                    <option key={n} value={n} />
+              <div>
+                <label
+                  htmlFor="modal-timeframe"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  المدة الزمنية
+                </label>
+                <input
+                  id="modal-timeframe"
+                  type="text"
+                  list="timeframe-presets-list"
+                  value={modalState.timeframe}
+                  onChange={(e) =>
+                    setModalState({ ...modalState, timeframe: e.target.value })
+                  }
+                  placeholder="خلال الاجتماع / شهر"
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-[#E2E8F0] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
+                />
+                <datalist id="timeframe-presets-list">
+                  {TIMEFRAME_PRESETS.map((tf) => (
+                    <option key={tf} value={tf} />
                   ))}
                 </datalist>
               </div>
