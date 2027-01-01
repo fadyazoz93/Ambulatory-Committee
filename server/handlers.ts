@@ -168,10 +168,13 @@ function isValidMinute(value: unknown): value is MonthlyMinute {
 function handleServerError(res: ServerResponse, err: unknown): void {
   const message = err instanceof Error ? err.message : 'UNKNOWN';
   const lower = message.toLowerCase();
-  const code =
+  const rawCode =
     err && typeof err === 'object' && 'code' in err
       ? String((err as { code?: unknown }).code ?? '')
       : '';
+  const safeLibsqlCode = /^[A-Z0-9_]{2,48}$/.test(rawCode) ? rawCode : undefined;
+  const httpStatusMatch = message.match(/\bHTTP status (\d{3})\b/i);
+  const httpStatus = httpStatusMatch ? Number(httpStatusMatch[1]) : undefined;
 
   if (message === 'PAYLOAD_TOO_LARGE') {
     sendJson(res, 413, { error: 'حجم البيانات المرسلة يتجاوز الحد المسموح به' });
@@ -186,37 +189,55 @@ function handleServerError(res: ServerResponse, err: unknown): void {
     return;
   }
 
-  // Never log tokens or expose raw database errors/URLs to clients
-  console.error('[Turso API Error]:', code || 'ERR', message);
+  // Never log tokens or expose raw database URLs/SQL to clients
+  console.error('[Turso API Error]:', safeLibsqlCode || 'ERR', message);
 
   if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
     lower.includes('401') ||
     lower.includes('403') ||
     lower.includes('unauthorized') ||
     lower.includes('forbidden') ||
     lower.includes('jwt') ||
     lower.includes('auth') ||
-    code === 'SERVER_ERROR' && lower.includes('token')
+    (safeLibsqlCode === 'SERVER_ERROR' && lower.includes('token'))
   ) {
     sendJson(res, 500, {
       code: 'TURSO_AUTH_ERROR',
+      ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
+      ...(httpStatus ? { httpStatus } : {}),
       error:
         'فشل التحقق من رمز قاعدة البيانات (TURSO_AUTH_TOKEN) — يرجى تجديده وتحديثه في إعدادات Vercel',
     });
     return;
   }
 
+  if (lower.includes('readonly') || lower.includes('read-only') || lower.includes('read only')) {
+    sendJson(res, 500, {
+      code: 'TURSO_READONLY',
+      ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
+      error:
+        'رمز الاتصال بـ Turso للقراءة فقط — يرجى إنشاء رمز بصلاحية القراءة والكتابة (Read & Write) وتحديثه في إعدادات Vercel',
+    });
+    return;
+  }
+
   if (
+    httpStatus === 402 ||
+    httpStatus === 404 ||
+    httpStatus === 429 ||
     lower.includes('402') ||
     lower.includes('429') ||
     lower.includes('quota') ||
     lower.includes('archived') ||
     lower.includes('suspended') ||
-    lower.includes('blocked') ||
-    lower.includes('404')
+    lower.includes('blocked')
   ) {
     sendJson(res, 500, {
       code: 'TURSO_UNAVAILABLE',
+      ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
+      ...(httpStatus ? { httpStatus } : {}),
       error:
         'قاعدة بيانات Turso غير متاحة حالياً أو تم تجاوز حد الاستخدام الشهري — يرجى مراجعة لوحة تحكم Turso',
     });
@@ -232,6 +253,7 @@ function handleServerError(res: ServerResponse, err: unknown): void {
   ) {
     sendJson(res, 500, {
       code: 'TURSO_NETWORK_ERROR',
+      ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
       error:
         'تعذر الاتصال بخادم قاعدة بيانات Turso — يرجى التحقق من رابط TURSO_DATABASE_URL في إعدادات Vercel',
     });
@@ -240,6 +262,8 @@ function handleServerError(res: ServerResponse, err: unknown): void {
 
   sendJson(res, 500, {
     code: 'TURSO_QUERY_ERROR',
+    ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
+    ...(httpStatus ? { httpStatus } : {}),
     error: 'تعذر إتمام العملية مع قاعدة البيانات',
   });
 }

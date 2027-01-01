@@ -58,7 +58,6 @@ async function fetchWithRetry(
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
       const response = await fetch(input, requestInit);
-      // Retry once on transient 5xx responses (e.g., serverless cold start) unless keepalive unload
       if (response.status >= 500 && attempt < retries && !requestInit.keepalive) {
         await new Promise((r) => window.setTimeout(r, 450 * (attempt + 1)));
         continue;
