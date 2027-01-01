@@ -12,6 +12,7 @@ import {
   Calendar,
   Pencil,
   Check,
+  RefreshCw,
 } from 'lucide-react';
 import {
   CenterStats,
@@ -57,6 +58,8 @@ interface CenterLoginPageProps {
     schedule: CenterScheduleSelection,
   ) => void;
   onDeleteCenter: (centerId: string) => void;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
 }
 
 function formatCenterScheduleLabel(center: MedicalCenter): string | null {
@@ -78,6 +81,8 @@ export const CenterLoginPage: React.FC<CenterLoginPageProps> = ({
   onAddCenter,
   onUpdateCenterSchedule,
   onDeleteCenter,
+  onRefresh,
+  isRefreshing = false,
 }) => {
   const [loginName, setLoginName] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -310,14 +315,33 @@ export const CenterLoginPage: React.FC<CenterLoginPageProps> = ({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => handleOpenAddModal()}
-            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>إضافة مركز طبي</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={isRefreshing}
+                aria-label="تحديث البيانات"
+                title="تحديث قائمة المراكز والبيانات"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 shrink-0 ${isRefreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">تحديث</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => handleOpenAddModal()}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0D9488] hover:bg-[#0F766E] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>إضافة مركز طبي</span>
+            </button>
+          </div>
         </div>
       </header>
 

@@ -20,7 +20,7 @@ async function startServer() {
   const app = express();
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.all('/api/centers', (req, res) => {
     void handleCenters(req, res);

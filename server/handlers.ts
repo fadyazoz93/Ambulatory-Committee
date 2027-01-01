@@ -19,7 +19,7 @@ import {
   upsertMinuteInTurso,
 } from './turso.js';
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap to protect serverless memory
+const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MB cap (within Vercel serverless payload limit)
 const MONTH_KEY_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 const YEAR_REGEX = /^\d{4}$/;
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -36,7 +36,14 @@ export function sendJson(
 ): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader(
+    'Cache-Control',
+    'no-store, no-cache, must-revalidate, proxy-revalidate',
+  );
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
   res.end(JSON.stringify(payload));
 }
 

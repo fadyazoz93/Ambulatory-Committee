@@ -12,6 +12,7 @@ import {
   LogOut,
   PanelRightOpen,
   PanelRightClose,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AppDataState,
@@ -106,6 +107,15 @@ function mergeCommitteesLists(
   return Array.from(byId.values());
 }
 
+function replaceCenterCommittees(
+  existing: Committee[],
+  centerId: string,
+  incomingForCenter: Committee[],
+): Committee[] {
+  const otherCenters = existing.filter((c) => c.centerId !== centerId);
+  return [...otherCenters, ...incomingForCenter];
+}
+
 function mergeMinutesLists(
   existing: MonthlyMinute[],
   incoming: MonthlyMinute[],
@@ -169,6 +179,8 @@ export default function App() {
   const initialLocal = initialLocalDataRef.current;
 
   const [data, setData] = useState<AppDataState>(initialLocal);
+  const dataRef = useRef<AppDataState>(data);
+  dataRef.current = data;
   const [storageMode, setStorageMode] = useState<StorageBackendMode>('local');
   const storageModeRef = useRef<StorageBackendMode>('local');
 
@@ -185,15 +197,32 @@ export default function App() {
 
   const minuteSyncTimersRef = useRef<Record<string, number>>({});
   const committeeSyncTimersRef = useRef<Record<string, number>>({});
+  const pendingMinuteSavesRef = useRef<Map<string, MonthlyMinute>>(new Map());
+  const pendingCommitteeSavesRef = useRef<
+    Map<string, { committee: Committee; initialMinute?: MonthlyMinute }>
+  >(new Map());
+  const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
+  const lastRefreshAtRef = useRef<number>(0);
+  const isRefreshingRef = useRef<boolean>(false);
 
   // Starts on the Center Login Page so the user logs into a specific medical center
   const [activeCenterId, setActiveCenterId] = useState<string | null>(null);
   const [isLoadingCenter, setIsLoadingCenter] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [selectedCommitteeId, setSelectedCommitteeId] = useState<string>('');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>('2026-12');
 
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('members');
+
+  const activeCenterIdRef = useRef<string | null>(activeCenterId);
+  activeCenterIdRef.current = activeCenterId;
+  const selectedCommitteeIdRef = useRef<string>(selectedCommitteeId);
+  selectedCommitteeIdRef.current = selectedCommitteeId;
+  const selectedMonthKeyRef = useRef<string>(selectedMonthKey);
+  selectedMonthKeyRef.current = selectedMonthKey;
+  const activeSectionRef = useRef<WorkspaceSection>(activeSection);
+  activeSectionRef.current = activeSection;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -233,13 +262,61 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  // Cleanup pending debounce timers on unmount
-  useEffect(() => {
-    return () => {
-      Object.values(minuteSyncTimersRef.current).forEach((t) => window.clearTimeout(t));
-      Object.values(committeeSyncTimersRef.current).forEach((t) =>
-        window.clearTimeout(t),
+  const flushPendingSaves = async (useKeepalive = false): Promise<void> => {
+    if (storageModeRef.current !== 'turso') return;
+
+    Object.entries(minuteSyncTimersRef.current).forEach(([id, timer]) => {
+      window.clearTimeout(timer);
+      delete minuteSyncTimersRef.current[id];
+    });
+    Object.entries(committeeSyncTimersRef.current).forEach(([id, timer]) => {
+      window.clearTimeout(timer);
+      delete committeeSyncTimersRef.current[id];
+    });
+
+    const committeesToSave = Array.from(pendingCommitteeSavesRef.current.entries());
+    pendingCommitteeSavesRef.current.clear();
+
+    const minutesToSave = Array.from(pendingMinuteSavesRef.current.entries());
+    pendingMinuteSavesRef.current.clear();
+
+    if (committeesToSave.length === 0 && minutesToSave.length === 0) return;
+
+    const tasks: Promise<unknown>[] = [];
+    for (const [, entry] of committeesToSave) {
+      tasks.push(
+        saveCommitteeToTurso(entry.committee, entry.initialMinute, {
+          keepalive: useKeepalive,
+        }),
       );
+    }
+    for (const [, minute] of minutesToSave) {
+      tasks.push(saveMinuteToTurso(minute, { keepalive: useKeepalive }));
+    }
+
+    await Promise.allSettled(tasks);
+  };
+
+  // Flush pending debounced writes before tab close, hide, or unmount so edits never get dropped
+  useEffect(() => {
+    const handleVisibilityHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingSaves(true);
+      }
+    };
+    const handlePageHide = () => {
+      void flushPendingSaves(true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityHide);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      void flushPendingSaves(true);
     };
   }, []);
 
@@ -254,6 +331,7 @@ export default function App() {
 
         storageModeRef.current = 'turso';
         setStorageMode('turso');
+        lastRefreshAtRef.current = Date.now();
 
         const remoteCenters = res.centers ?? [];
         const remoteStats = res.centerStats ?? [];
@@ -298,7 +376,8 @@ export default function App() {
       }
     };
 
-    void initTurso();
+    const promise = initTurso();
+    bootstrapPromiseRef.current = promise;
     return () => {
       cancelled = true;
     };
@@ -405,6 +484,7 @@ export default function App() {
 
   const scheduleMinuteSync = (minute: MonthlyMinute, immediate = false) => {
     if (storageModeRef.current !== 'turso') return;
+    pendingMinuteSavesRef.current.set(minute.id, minute);
     const existingTimer = minuteSyncTimersRef.current[minute.id];
     if (existingTimer) {
       window.clearTimeout(existingTimer);
@@ -412,6 +492,9 @@ export default function App() {
     }
 
     const run = async () => {
+      if (pendingMinuteSavesRef.current.get(minute.id) === minute) {
+        pendingMinuteSavesRef.current.delete(minute.id);
+      }
       try {
         await saveMinuteToTurso(minute);
       } catch {
@@ -427,7 +510,7 @@ export default function App() {
     minuteSyncTimersRef.current[minute.id] = window.setTimeout(() => {
       delete minuteSyncTimersRef.current[minute.id];
       void run();
-    }, 700);
+    }, 600);
   };
 
   const scheduleCommitteeSync = (
@@ -436,6 +519,7 @@ export default function App() {
     immediate = false,
   ) => {
     if (storageModeRef.current !== 'turso') return;
+    pendingCommitteeSavesRef.current.set(committee.id, { committee, initialMinute });
     const existingTimer = committeeSyncTimersRef.current[committee.id];
     if (existingTimer) {
       window.clearTimeout(existingTimer);
@@ -443,6 +527,10 @@ export default function App() {
     }
 
     const run = async () => {
+      const pending = pendingCommitteeSavesRef.current.get(committee.id);
+      if (pending && pending.committee === committee) {
+        pendingCommitteeSavesRef.current.delete(committee.id);
+      }
       try {
         await saveCommitteeToTurso(committee, initialMinute);
       } catch {
@@ -458,8 +546,165 @@ export default function App() {
     committeeSyncTimersRef.current[committee.id] = window.setTimeout(() => {
       delete committeeSyncTimersRef.current[committee.id];
       void run();
-    }, 700);
+    }, 600);
   };
+
+  const handleRefreshFromServer = async (silent = false) => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
+    if (!silent) setIsRefreshing(true);
+
+    try {
+      await flushPendingSaves(false);
+
+      if (storageModeRef.current !== 'turso') {
+        const probe = await fetchTursoBootstrap();
+        if (probe.mode !== 'turso') {
+          if (!silent) {
+            showToast(
+              'التطبيق يعمل حالياً بالتخزين المحلي على هذا الجهاز فقط — لمزامنة البيانات بين سطح المكتب والهاتف يلزم ربط قاعدة بيانات Turso أو نقل نسخة احتياطية',
+            );
+          }
+          return;
+        }
+
+        storageModeRef.current = 'turso';
+        setStorageMode('turso');
+        const statsMap: Record<string, CenterStats> = {};
+        for (const s of probe.centerStats ?? []) statsMap[s.centerId] = s;
+        loadedCentersRef.current.clear();
+        loadedCommitteesRef.current.clear();
+        archiveLoadedCentersRef.current.clear();
+        setData({ centers: probe.centers ?? [], committees: [], minutes: [] });
+        setSummariesByCommittee({});
+        setTursoCenterStats(statsMap);
+        setActiveCenterId(null);
+        setSelectedCommitteeId('');
+        lastRefreshAtRef.current = Date.now();
+        if (!silent) {
+          showToast('تم الاتصال بقاعدة البيانات وتحديث البيانات');
+        }
+        return;
+      }
+
+      const currentCenterId = activeCenterIdRef.current;
+      const currentCommitteeId = selectedCommitteeIdRef.current;
+      const currentMonthKey = selectedMonthKeyRef.current;
+      const currentSection = activeSectionRef.current;
+
+      if (!currentCenterId) {
+        const res = await fetchTursoBootstrap();
+        if (res.mode !== 'turso') return;
+        const statsMap: Record<string, CenterStats> = {};
+        for (const s of res.centerStats ?? []) statsMap[s.centerId] = s;
+        loadedCentersRef.current.clear();
+        loadedCommitteesRef.current.clear();
+        archiveLoadedCentersRef.current.clear();
+        setData((prev) => ({
+          ...prev,
+          centers: res.centers ?? prev.centers,
+        }));
+        setTursoCenterStats(statsMap);
+        lastRefreshAtRef.current = Date.now();
+        if (!silent) {
+          showToast('تم تحديث قائمة المراكز من قاعدة البيانات');
+        }
+        return;
+      }
+
+      const res = await fetchTursoBootstrap(
+        currentCenterId,
+        currentCommitteeId || undefined,
+        currentMonthKey || undefined,
+        true,
+      );
+      if (res.mode !== 'turso') return;
+
+      const remoteCommittees = (res.committees ?? []).map((c) => {
+        const latestForComm = (res.minutes ?? [])
+          .filter((m) => m.committeeId === c.id)
+          .sort((a, b) => b.monthKey.localeCompare(a.monthKey))[0];
+        return {
+          ...c,
+          centerId: c.centerId || currentCenterId,
+          settings: buildDefaultCommitteeSettings(c, latestForComm),
+        };
+      });
+      const remoteMinutes = res.minutes ?? [];
+
+      loadedCentersRef.current.add(currentCenterId);
+      if (res.activeCommitteeId) {
+        loadedCommitteesRef.current.add(res.activeCommitteeId);
+        setSummariesByCommittee((prev) => ({
+          ...prev,
+          [res.activeCommitteeId as string]: res.summaries ?? [],
+        }));
+      }
+      if (res.centerStats) {
+        const statsMap: Record<string, CenterStats> = {};
+        for (const s of res.centerStats) statsMap[s.centerId] = s;
+        setTursoCenterStats((prev) => ({ ...prev, ...statsMap }));
+      }
+
+      let archiveMinutes: MonthlyMinute[] = [];
+      if (currentSection === 'archive') {
+        const archiveRes = await fetchTursoArchive({ centerId: currentCenterId });
+        if (archiveRes.mode === 'turso') {
+          archiveMinutes = archiveRes.minutes;
+          archiveLoadedCentersRef.current.add(currentCenterId);
+        }
+      } else {
+        archiveLoadedCentersRef.current.delete(currentCenterId);
+      }
+
+      const incomingMinutes = mergeMinutesLists(remoteMinutes, archiveMinutes);
+
+      setData((prev) => ({
+        centers: res.centers ?? prev.centers,
+        committees: replaceCenterCommittees(
+          prev.committees,
+          currentCenterId,
+          remoteCommittees,
+        ),
+        minutes: mergeMinutesLists(prev.minutes, incomingMinutes),
+      }));
+
+      lastRefreshAtRef.current = Date.now();
+      if (!silent) {
+        showToast('تم تحديث البيانات من قاعدة البيانات بنجاح');
+      }
+    } catch {
+      if (!silent) {
+        showToast('تعذر تحديث البيانات من قاعدة البيانات');
+      }
+    } finally {
+      isRefreshingRef.current = false;
+      if (!silent) setIsRefreshing(false);
+    }
+  };
+
+  // Automatically pull fresh cross-device updates when returning to this tab/app (e.g. phone after desktop edit)
+  useEffect(() => {
+    const maybeAutoRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (storageModeRef.current !== 'turso') return;
+      if (
+        pendingMinuteSavesRef.current.size > 0 ||
+        pendingCommitteeSavesRef.current.size > 0
+      ) {
+        return;
+      }
+      if (Date.now() - lastRefreshAtRef.current < 8000) return;
+      void handleRefreshFromServer(true);
+    };
+
+    document.addEventListener('visibilitychange', maybeAutoRefresh);
+    window.addEventListener('focus', maybeAutoRefresh);
+    return () => {
+      document.removeEventListener('visibilitychange', maybeAutoRefresh);
+      window.removeEventListener('focus', maybeAutoRefresh);
+    };
+  }, []);
 
   // =========================================================================
   // CENTER STATS, ISOLATION & NAVIGATION
@@ -588,21 +833,27 @@ export default function App() {
     centerId: string,
     scheduleOverride?: CenterScheduleSelection,
   ) => {
-    const targetCenter = data.centers.find((c) => c.id === centerId);
-    if (!targetCenter) return;
-
     setIsLoadingCenter(true);
     try {
-      let currentCommittees = data.committees;
-      let currentMinutes = data.minutes;
+      // Wait for initial Turso bootstrap if still in progress so we never enter stale localStorage before cloud connects
+      if (bootstrapPromiseRef.current) {
+        await bootstrapPromiseRef.current;
+      }
+      await flushPendingSaves(false);
 
-      // Lazy-load this center's data from Turso if not already cached
-      if (
-        storageModeRef.current === 'turso' &&
-        !loadedCentersRef.current.has(centerId)
-      ) {
+      const latestData = dataRef.current;
+      const targetCenter = latestData.centers.find((c) => c.id === centerId);
+      if (!targetCenter) return;
+
+      let currentCommittees = latestData.committees;
+      let currentMinutes = latestData.minutes;
+
+      // Always fetch fresh center data from Turso on login so edits made on desktop/other devices appear immediately
+      if (storageModeRef.current === 'turso') {
         const res = await fetchTursoBootstrap(centerId, undefined, undefined, false);
         loadedCentersRef.current.add(centerId);
+        archiveLoadedCentersRef.current.delete(centerId);
+        lastRefreshAtRef.current = Date.now();
 
         const remoteCommittees = (res.committees ?? []).map((c) => {
           const latestForComm = (res.minutes ?? [])
@@ -616,12 +867,20 @@ export default function App() {
         });
         const remoteMinutes = res.minutes ?? [];
 
-        currentCommittees = mergeCommitteesLists(currentCommittees, remoteCommittees);
+        currentCommittees = replaceCenterCommittees(
+          currentCommittees,
+          centerId,
+          remoteCommittees,
+        );
         currentMinutes = mergeMinutesLists(currentMinutes, remoteMinutes);
 
         setData((prev) => ({
           ...prev,
-          committees: mergeCommitteesLists(prev.committees, remoteCommittees),
+          committees: replaceCenterCommittees(
+            prev.committees,
+            centerId,
+            remoteCommittees,
+          ),
           minutes: mergeMinutesLists(prev.minutes, remoteMinutes),
         }));
 
@@ -796,6 +1055,7 @@ export default function App() {
   };
 
   const handleLogoutToCenterLogin = () => {
+    void flushPendingSaves(false);
     setActiveCenterId(null);
     setSelectedCommitteeId('');
     setActiveSection('members');
@@ -1002,6 +1262,7 @@ export default function App() {
         window.clearTimeout(timer);
         delete committeeSyncTimersRef.current[cid];
       }
+      pendingCommitteeSavesRef.current.delete(cid);
       loadedCommitteesRef.current.delete(cid);
     });
     removedMinuteIds.forEach((mid) => {
@@ -1010,6 +1271,7 @@ export default function App() {
         window.clearTimeout(timer);
         delete minuteSyncTimersRef.current[mid];
       }
+      pendingMinuteSavesRef.current.delete(mid);
     });
 
     loadedCentersRef.current.delete(centerId);
@@ -1079,14 +1341,12 @@ export default function App() {
 
   const handleSelectCommittee = async (committeeId: string) => {
     if (!activeCenter) return;
-    if (
-      storageModeRef.current === 'turso' &&
-      !loadedCommitteesRef.current.has(committeeId) &&
-      !archiveLoadedCentersRef.current.has(activeCenter.id)
-    ) {
+    if (storageModeRef.current === 'turso') {
+      await flushPendingSaves(false);
       try {
         const res = await fetchTursoMinutesWindow(committeeId, undefined, true);
         loadedCommitteesRef.current.add(committeeId);
+        lastRefreshAtRef.current = Date.now();
 
         if (res.summaries) {
           setSummariesByCommittee((prev) => ({
@@ -1253,6 +1513,7 @@ export default function App() {
       window.clearTimeout(pendingCommTimer);
       delete committeeSyncTimersRef.current[committeeId];
     }
+    pendingCommitteeSavesRef.current.delete(committeeId);
 
     const minutesToDelete = data.minutes.filter((m) => m.committeeId === committeeId);
     for (const m of minutesToDelete) {
@@ -1261,6 +1522,7 @@ export default function App() {
         window.clearTimeout(pendingMinTimer);
         delete minuteSyncTimersRef.current[m.id];
       }
+      pendingMinuteSavesRef.current.delete(m.id);
     }
 
     const deletedSummariesCount = (summariesByCommittee[committeeId] ?? []).length;
@@ -1345,17 +1607,23 @@ export default function App() {
         ),
     );
 
+    // Always check Turso before creating a new month if not loaded in memory so we never overwrite a month saved on another device
     if (
       storageModeRef.current === 'turso' &&
-      !archiveLoadedCentersRef.current.has(activeCenter.id) &&
-      ((!existsInMemory && existsInRemoteSummary) || hasUnloadedPrevSummary)
+      (!existsInMemory || hasUnloadedPrevSummary)
     ) {
       try {
         const res = await fetchTursoMinutesWindow(
           activeCommittee.id,
           targetMonthKey,
-          false,
+          !existsInRemoteSummary,
         );
+        if (res.summaries) {
+          setSummariesByCommittee((prev) => ({
+            ...prev,
+            [activeCommittee.id]: res.summaries ?? [],
+          }));
+        }
         if (res.minutes.length > 0) {
           currentPool = mergeMinutesLists(currentPool, res.minutes);
           setData((prev) => ({
@@ -1457,6 +1725,7 @@ export default function App() {
         window.clearTimeout(pendingTimer);
         delete minuteSyncTimersRef.current[minuteId];
       }
+      pendingMinuteSavesRef.current.delete(minuteId);
       void deleteMinuteFromTurso(minuteId).catch(() => {
         showToast('تعذر حذف المحضر من قاعدة البيانات');
       });
@@ -1918,6 +2187,7 @@ export default function App() {
   };
 
   const handleExportBackup = async () => {
+    await flushPendingSaves(false);
     if (storageModeRef.current === 'turso') {
       try {
         const res = await fetchTursoArchive();
@@ -1959,6 +2229,8 @@ export default function App() {
           onAddCenter={handleAddCenter}
           onUpdateCenterSchedule={handleUpdateCenterSchedule}
           onDeleteCenter={handleDeleteCenter}
+          onRefresh={() => void handleRefreshFromServer(false)}
+          isRefreshing={isRefreshing}
         />
 
         {toastMessage && (
@@ -2115,6 +2387,21 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleRefreshFromServer(false)}
+              disabled={isRefreshing}
+              aria-label="تحديث البيانات من السحابة"
+              title="تحديث ومزامنة البيانات الآن"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 sm:px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:border-[#0D9488]/40 hover:text-[#0D9488] disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-4 h-4 shrink-0 ${isRefreshing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="hidden md:inline">تحديث</span>
+            </button>
+
             <button
               type="button"
               onClick={handleLogoutToCenterLogin}
