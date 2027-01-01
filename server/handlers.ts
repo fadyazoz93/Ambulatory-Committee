@@ -260,10 +260,16 @@ function handleServerError(res: ServerResponse, err: unknown): void {
     return;
   }
 
+  const structuralHintMatch = message.match(
+    /(no such (?:column|table|index|trigger):\s*[a-zA-Z0-9_.-]+|table [a-zA-Z0-9_]+ has no column named [a-zA-Z0-9_]+|syntax error near [^\n]{1,32}|UNIQUE constraint failed:\s*[a-zA-Z0-9_., ]+)/i,
+  );
+  const safeSqlHint = structuralHintMatch ? structuralHintMatch[1] : undefined;
+
   sendJson(res, 500, {
     code: 'TURSO_QUERY_ERROR',
     ...(safeLibsqlCode ? { libsqlCode: safeLibsqlCode } : {}),
     ...(httpStatus ? { httpStatus } : {}),
+    ...(safeSqlHint ? { sqlHint: safeSqlHint } : {}),
     error: 'تعذر إتمام العملية مع قاعدة البيانات',
   });
 }

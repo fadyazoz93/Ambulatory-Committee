@@ -14,7 +14,7 @@ const DEFAULT_CENTER_ID = 'center_main';
  * Schema version stored in standard table `_schema_meta` (1 PK row read on cold start,
  * 0 reads once cached in warm serverless memory — avoids PRAGMA user_version restrictions on Turso Cloud).
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 let cachedClient: Client | null = null;
 let cachedClientKey = '';
@@ -259,7 +259,7 @@ async function ensureColumnExists(
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
-    if (msg.includes('duplicate column name')) {
+    if (msg.includes('duplicate column') || msg.includes('already exists')) {
       return;
     }
     throw err;
@@ -272,9 +272,15 @@ async function readTableColumns(
 ): Promise<Set<string> | null> {
   try {
     const info = await client.execute(`PRAGMA table_info(${tableName})`);
-    return new Set(
-      info.rows.map((row) => String((row as unknown as Record<string, unknown>).name)),
-    );
+    const cols = new Set<string>();
+    for (const row of info.rows) {
+      const rec = row as unknown as Record<string | number, unknown>;
+      const colName = rec.name ?? rec[1];
+      if (typeof colName === 'string' && colName.length > 0) {
+        cols.add(colName);
+      }
+    }
+    return cols.size > 0 ? cols : null;
   } catch {
     return null;
   }
@@ -293,8 +299,8 @@ async function runOptionalStatement(
   }
 }
 
-export async function ensureTursoSchema(): Promise<void> {
-  if (schemaReadyPromise) {
+export async function ensureTursoSchema(force = false): Promise<void> {
+  if (schemaReadyPromise && !force) {
     return schemaReadyPromise;
   }
 
@@ -302,18 +308,20 @@ export async function ensureTursoSchema(): Promise<void> {
   schemaReadyPromise = (async () => {
     try {
       // Fast-path: 1 PK row read on standard `_schema_meta` table (no PRAGMA needed on migrated DBs)
-      try {
-        const metaRes = await client.execute({
-          sql: `SELECT value FROM _schema_meta WHERE key = 'schema_version'`,
-          args: [],
-        });
-        const firstRow = metaRes.rows[0] as unknown as Record<string, unknown> | undefined;
-        const currentVersion = Number(firstRow?.value ?? 0) || 0;
-        if (currentVersion >= SCHEMA_VERSION) {
-          return;
+      if (!force) {
+        try {
+          const metaRes = await client.execute({
+            sql: `SELECT value FROM _schema_meta WHERE key = 'schema_version'`,
+            args: [],
+          });
+          const firstRow = metaRes.rows[0] as unknown as Record<string, unknown> | undefined;
+          const currentVersion = Number(firstRow?.value ?? 0) || 0;
+          if (currentVersion >= SCHEMA_VERSION) {
+            return;
+          }
+        } catch {
+          // `_schema_meta` does not exist yet — proceed with idempotent migration below
         }
-      } catch {
-        // `_schema_meta` does not exist yet — proceed with idempotent migration below
       }
 
       // 1. Ensure base tables exist individually (never bundled with PRAGMAs)
@@ -321,49 +329,56 @@ export async function ensureTursoSchema(): Promise<void> {
         await client.execute(stmt);
       }
 
-      // 2. Safe column migrations for legacy databases
+      // 2. Complete column migrations across all 3 tables so legacy Turso DBs never hit missing-column errors
       const [centerCols, commCols, minCols] = await Promise.all([
         readTableColumns(client, 'centers'),
         readTableColumns(client, 'committees'),
         readTableColumns(client, 'monthly_minutes'),
       ]);
 
-      await ensureColumnExists(client, 'centers', 'meeting_weekday', 'INTEGER', centerCols);
-      await ensureColumnExists(
-        client,
-        'centers',
-        'meeting_week_ordinal',
-        `TEXT NOT NULL DEFAULT 'first'`,
-        centerCols,
-      );
-      await ensureColumnExists(
-        client,
-        'centers',
-        'committees_count',
-        'INTEGER NOT NULL DEFAULT 0',
-        centerCols,
-      );
-      await ensureColumnExists(
-        client,
-        'centers',
-        'minutes_count',
-        'INTEGER NOT NULL DEFAULT 0',
-        centerCols,
-      );
-      await ensureColumnExists(
-        client,
-        'committees',
-        'center_id',
-        `TEXT NOT NULL DEFAULT 'center_main'`,
-        commCols,
-      );
-      await ensureColumnExists(
-        client,
-        'monthly_minutes',
-        'center_id',
-        `TEXT NOT NULL DEFAULT 'center_main'`,
-        minCols,
-      );
+      const centerColumns: [string, string][] = [
+        ['name', `TEXT NOT NULL DEFAULT ''`],
+        ['organization', `TEXT NOT NULL DEFAULT ''`],
+        ['description', `TEXT NOT NULL DEFAULT ''`],
+        ['meeting_weekday', `INTEGER`],
+        ['meeting_week_ordinal', `TEXT NOT NULL DEFAULT 'first'`],
+        ['committees_count', `INTEGER NOT NULL DEFAULT 0`],
+        ['minutes_count', `INTEGER NOT NULL DEFAULT 0`],
+        ['created_at', `TEXT NOT NULL DEFAULT ''`],
+        ['updated_at', `TEXT NOT NULL DEFAULT ''`],
+      ];
+      for (const [col, def] of centerColumns) {
+        await ensureColumnExists(client, 'centers', col, def, centerCols);
+      }
+
+      const committeeColumns: [string, string][] = [
+        ['center_id', `TEXT NOT NULL DEFAULT 'center_main'`],
+        ['name', `TEXT NOT NULL DEFAULT ''`],
+        ['organization', `TEXT NOT NULL DEFAULT ''`],
+        ['description', `TEXT NOT NULL DEFAULT ''`],
+        ['settings_json', `TEXT`],
+        ['created_at', `TEXT NOT NULL DEFAULT ''`],
+        ['updated_at', `TEXT NOT NULL DEFAULT ''`],
+      ];
+      for (const [col, def] of committeeColumns) {
+        await ensureColumnExists(client, 'committees', col, def, commCols);
+      }
+
+      const minuteColumns: [string, string][] = [
+        ['center_id', `TEXT NOT NULL DEFAULT 'center_main'`],
+        ['committee_id', `TEXT NOT NULL DEFAULT ''`],
+        ['month_key', `TEXT NOT NULL DEFAULT ''`],
+        ['status', `TEXT NOT NULL DEFAULT 'draft'`],
+        ['meeting_number', `TEXT NOT NULL DEFAULT ''`],
+        ['meeting_date', `TEXT NOT NULL DEFAULT ''`],
+        ['topics_count', `INTEGER NOT NULL DEFAULT 0`],
+        ['members_count', `INTEGER NOT NULL DEFAULT 0`],
+        ['payload_json', `TEXT NOT NULL DEFAULT '{}'`],
+        ['updated_at', `TEXT NOT NULL DEFAULT ''`],
+      ];
+      for (const [col, def] of minuteColumns) {
+        await ensureColumnExists(client, 'monthly_minutes', col, def, minCols);
+      }
 
       // 3. If legacy committees exist without any center rows, register default center automatically
       try {
@@ -736,12 +751,27 @@ export async function fetchCentersWithStats(): Promise<{
   await ensureTursoSchema();
   const client = getTursoClient();
 
-  const centersRes = await client.execute(
-    `SELECT id, name, organization, description, meeting_weekday, meeting_week_ordinal,
-            committees_count, minutes_count, created_at
-     FROM centers
-     ORDER BY created_at ASC, id ASC`,
-  );
+  let centersRes;
+  try {
+    centersRes = await client.execute(
+      `SELECT id, name, organization, description, meeting_weekday, meeting_week_ordinal,
+              committees_count, minutes_count, created_at
+       FROM centers
+       ORDER BY created_at ASC, id ASC`,
+    );
+  } catch {
+    await ensureTursoSchema(true);
+    try {
+      centersRes = await client.execute(
+        `SELECT id, name, organization, description, meeting_weekday, meeting_week_ordinal,
+                committees_count, minutes_count, created_at
+         FROM centers
+         ORDER BY created_at ASC, id ASC`,
+      );
+    } catch {
+      centersRes = await client.execute(`SELECT * FROM centers ORDER BY id ASC`);
+    }
+  }
 
   const centers: MedicalCenter[] = [];
   const centerStats: CenterStats[] = [];
