@@ -216,11 +216,12 @@ export async function restoreBackupToTurso(
   committees: Committee[],
   minutes: MonthlyMinute[],
   seedIfEmptyOnly = false,
+  mergeMode = false,
 ): Promise<{ applied: boolean }> {
   const res = await fetchWithRetry('/api/backup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ centers, committees, minutes, seedIfEmptyOnly }),
+    body: JSON.stringify({ centers, committees, minutes, seedIfEmptyOnly, mergeMode }),
   });
   return parseApiResponse<{ applied: boolean }>(res);
 }

@@ -51,8 +51,10 @@ import {
   createStarterCommitteeForCenter,
   exportAppBackupJson,
   exportMinuteTopicsCsv,
+  extractRecoverableLocalData,
   loadAppData,
   normalizeAppDataState,
+  readExistingLocalAppData,
   saveAppData,
 } from './utils/storage';
 import { Sidebar } from './components/Sidebar';
@@ -172,6 +174,11 @@ function computeLocalCenterStats(
 }
 
 export default function App() {
+  const savedLocalBackupRef = useRef<AppDataState | null | undefined>(undefined);
+  if (savedLocalBackupRef.current === undefined) {
+    savedLocalBackupRef.current = readExistingLocalAppData();
+  }
+
   const initialLocalDataRef = useRef<AppDataState | null>(null);
   if (!initialLocalDataRef.current) {
     initialLocalDataRef.current = loadAppData();
@@ -183,6 +190,8 @@ export default function App() {
   dataRef.current = data;
   const [storageMode, setStorageMode] = useState<StorageBackendMode>('local');
   const storageModeRef = useRef<StorageBackendMode>('local');
+  const [isRecoveringLocal, setIsRecoveringLocal] = useState(false);
+  const [localRecoveryDismissed, setLocalRecoveryDismissed] = useState(false);
 
   const [tursoCenterStats, setTursoCenterStats] = useState<
     Record<string, CenterStats>
@@ -2223,6 +2232,89 @@ export default function App() {
     showToast('تم تنزيل النسخة الاحتياطية بنجاح');
   };
 
+  const savedLocalFingerprint = useMemo(() => {
+    const snap = savedLocalBackupRef.current;
+    if (!snap) return '';
+    return `${snap.centers.map((c) => c.id).sort().join(',')}|${snap.committees.length}|${snap.minutes.length}`;
+  }, []);
+
+  const alreadySyncedThisSnapshot = useMemo(() => {
+    if (!savedLocalFingerprint) return true;
+    try {
+      return (
+        window.localStorage.getItem('committee_local_recovery_synced_v1') ===
+        savedLocalFingerprint
+      );
+    } catch {
+      return false;
+    }
+  }, [savedLocalFingerprint]);
+
+  const recoverableLocalData = useMemo(() => {
+    if (
+      storageMode !== 'turso' ||
+      localRecoveryDismissed ||
+      alreadySyncedThisSnapshot
+    ) {
+      return null;
+    }
+    return extractRecoverableLocalData(
+      savedLocalBackupRef.current ?? null,
+      data.centers,
+      tursoCenterStats,
+    );
+  }, [
+    storageMode,
+    localRecoveryDismissed,
+    alreadySyncedThisSnapshot,
+    data.centers,
+    tursoCenterStats,
+  ]);
+
+  const handleRecoverLocalDataToTurso = async () => {
+    if (!recoverableLocalData || isRecoveringLocal) return;
+    setIsRecoveringLocal(true);
+    try {
+      await flushPendingSaves(false);
+      await restoreBackupToTurso(
+        recoverableLocalData.centers,
+        recoverableLocalData.committees,
+        recoverableLocalData.minutes,
+        false,
+        true,
+      );
+      try {
+        if (savedLocalFingerprint) {
+          window.localStorage.setItem(
+            'committee_local_recovery_synced_v1',
+            savedLocalFingerprint,
+          );
+        }
+      } catch {
+        // ignore storage errors
+      }
+      loadedCentersRef.current.clear();
+      loadedCommitteesRef.current.clear();
+      archiveLoadedCentersRef.current.clear();
+      setLocalRecoveryDismissed(true);
+      await handleRefreshFromServer(true);
+      showToast('تم استرجاع ومزامنة المراكز والمحاضر المحفوظة بنجاح على السحابة');
+    } catch {
+      showToast(
+        'تعذر استرجاع البيانات إلى قاعدة البيانات — يمكنك تنزيل نسخة احتياطية والمحاولة مرة أخرى',
+      );
+    } finally {
+      setIsRecoveringLocal(false);
+    }
+  };
+
+  const handleExportLocalRecoveryBackup = () => {
+    const localSnapshot = savedLocalBackupRef.current;
+    if (!localSnapshot) return;
+    exportAppBackupJson(localSnapshot);
+    showToast('تم تنزيل نسخة احتياطية من البيانات المحفوظة على هذا الجهاز');
+  };
+
   // =========================================================================
   // RENDER: CENTER LOGIN & MANAGEMENT PAGE WHEN NO CENTER IS ACTIVE
   // =========================================================================
@@ -2242,6 +2334,11 @@ export default function App() {
           onDeleteCenter={handleDeleteCenter}
           onRefresh={() => void handleRefreshFromServer(false)}
           isRefreshing={isRefreshing}
+          recoverableLocalData={recoverableLocalData}
+          isRecoveringLocal={isRecoveringLocal}
+          onRecoverLocalData={() => void handleRecoverLocalDataToTurso()}
+          onExportLocalBackup={handleExportLocalRecoveryBackup}
+          onDismissLocalRecovery={() => setLocalRecoveryDismissed(true)}
         />
 
         {toastMessage && (

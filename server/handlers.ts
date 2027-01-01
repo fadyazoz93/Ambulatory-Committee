@@ -586,6 +586,7 @@ export async function handleBackup(
       committees?: unknown;
       minutes?: unknown;
       seedIfEmptyOnly?: unknown;
+      mergeMode?: unknown;
     }>(req);
 
     if (
@@ -632,6 +633,7 @@ export async function handleBackup(
       validCommittees,
       validMinutes,
       body.seedIfEmptyOnly === true,
+      body.mergeMode === true,
     );
     sendJson(res, 200, { mode: 'turso', ...result });
   } catch (err) {

@@ -655,6 +655,7 @@ function buildMinuteUpsertStatement(
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(committee_id, month_key) DO UPDATE SET
         id = excluded.id,
+        center_id = excluded.center_id,
         status = excluded.status,
         meeting_number = excluded.meeting_number,
         meeting_date = excluded.meeting_date,
@@ -690,6 +691,7 @@ function buildMinuteUpsertStatement(
     )
     ON CONFLICT(committee_id, month_key) DO UPDATE SET
       id = excluded.id,
+      center_id = excluded.center_id,
       status = excluded.status,
       meeting_number = excluded.meeting_number,
       meeting_date = excluded.meeting_date,
@@ -1291,6 +1293,7 @@ export async function restoreFullBackupToTurso(
   committees: Committee[],
   minutes: MonthlyMinute[],
   seedIfEmptyOnly = false,
+  mergeMode = false,
 ): Promise<{ applied: boolean }> {
   await ensureTursoSchema();
   const client = getTursoClient();
@@ -1314,7 +1317,7 @@ export async function restoreFullBackupToTurso(
   }
 
   const statements: InStatement[] = [];
-  if (!seedIfEmptyOnly) {
+  if (!seedIfEmptyOnly && !mergeMode) {
     statements.push(`DELETE FROM monthly_minutes`);
     statements.push(`DELETE FROM committees`);
     statements.push(`DELETE FROM centers`);

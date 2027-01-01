@@ -1,6 +1,7 @@
 import { createSeedData } from '../data/seedData';
 import {
   AppDataState,
+  CenterStats,
   Committee,
   CommitteeSettings,
   MedicalCenter,
@@ -342,6 +343,178 @@ export function normalizeAppDataState(parsed: Partial<AppDataState>): AppDataSta
     centers: normalizedCenters,
     committees: normalizedCommittees,
     minutes: cleanMinutes,
+  };
+}
+
+const FACTORY_SEED_CENTER_IDS = new Set(['center_main', 'center_specialty']);
+const FACTORY_SEED_COMMITTEE_IDS = new Set([
+  'comm_ipc',
+  'comm_quality',
+  'comm_digital',
+]);
+
+/**
+ * Reads already-persisted localStorage app data WITHOUT creating starter seed data.
+ * Returns null on a fresh browser/device so empty browsers never trigger false recovery prompts.
+ */
+export function readExistingLocalAppData(): AppDataState | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AppDataState>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (
+      !Array.isArray(parsed.centers) &&
+      (!Array.isArray(parsed.committees) || parsed.committees.length === 0)
+    ) {
+      return null;
+    }
+    return normalizeAppDataState(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export interface RecoverableLocalCenterSummary {
+  localCenterId: string;
+  targetRemoteCenterId: string | null;
+  name: string;
+  committeesCount: number;
+  minutesCount: number;
+  isMissingCenter: boolean;
+}
+
+export interface RecoverableLocalData {
+  centers: MedicalCenter[];
+  committees: Committee[];
+  minutes: MonthlyMinute[];
+  summary: RecoverableLocalCenterSummary[];
+  totalCommittees: number;
+  totalMinutes: number;
+}
+
+/**
+ * Detects real user-created local centers/committees/minutes stored in browser localStorage
+ * that are missing from Turso or have more saved records than the matching cloud center.
+ * Automatically remaps any center whose normalized Arabic name already exists in Turso
+ * to that remote center's ID so merging never creates duplicate centers.
+ */
+export function extractRecoverableLocalData(
+  localData: AppDataState | null,
+  remoteCenters: MedicalCenter[],
+  remoteStats: Record<string, CenterStats>,
+): RecoverableLocalData | null {
+  if (!localData || localData.centers.length === 0) return null;
+
+  const remoteById = new Map<string, MedicalCenter>();
+  const remoteByName = new Map<string, MedicalCenter>();
+  for (const rc of remoteCenters) {
+    remoteById.set(rc.id, rc);
+    remoteByName.set(normalizeArabicCenterName(rc.name), rc);
+  }
+
+  const remappedCenters: MedicalCenter[] = [];
+  const remappedCommittees: Committee[] = [];
+  const recoverableMinutes: MonthlyMinute[] = [];
+  const summary: RecoverableLocalCenterSummary[] = [];
+
+  for (const localCenter of localData.centers) {
+    const localComms = localData.committees.filter(
+      (c) => c.centerId === localCenter.id,
+    );
+    const localCommIds = new Set(localComms.map((c) => c.id));
+    const localMins = localData.minutes.filter((m) =>
+      localCommIds.has(m.committeeId),
+    );
+
+    // Ignore untouched factory sample seed centers
+    if (FACTORY_SEED_CENTER_IDS.has(localCenter.id)) {
+      const hasCustomCommittee = localComms.some(
+        (c) => !FACTORY_SEED_COMMITTEE_IDS.has(c.id),
+      );
+      const hasCustomMinute = localMins.some(
+        (m) =>
+          !m.id.startsWith('min_ipc_2026_') &&
+          !m.id.startsWith('min_quality_2026_') &&
+          !m.id.startsWith('min_digital_2026_'),
+      );
+      if (!hasCustomCommittee && !hasCustomMinute) {
+        continue;
+      }
+    }
+
+    const remoteMatch =
+      remoteById.get(localCenter.id) ??
+      remoteByName.get(normalizeArabicCenterName(localCenter.name)) ??
+      null;
+
+    if (!remoteMatch) {
+      remappedCenters.push(localCenter);
+      remappedCommittees.push(...localComms);
+      recoverableMinutes.push(...localMins);
+      summary.push({
+        localCenterId: localCenter.id,
+        targetRemoteCenterId: null,
+        name: localCenter.name,
+        committeesCount: localComms.length,
+        minutesCount: localMins.length,
+        isMissingCenter: true,
+      });
+      continue;
+    }
+
+    const rStats = remoteStats[remoteMatch.id] ?? {
+      centerId: remoteMatch.id,
+      committeesCount: 0,
+      minutesCount: 0,
+    };
+
+    const hasMoreLocalData =
+      localComms.length > rStats.committeesCount ||
+      localMins.length > rStats.minutesCount;
+
+    if (hasMoreLocalData) {
+      // Merge into existing remote center ID to prevent duplicate centers
+      remappedCenters.push({
+        ...remoteMatch,
+        organization: remoteMatch.organization || localCenter.organization,
+        description: remoteMatch.description || localCenter.description,
+        meetingWeekday:
+          typeof remoteMatch.meetingWeekday === 'number'
+            ? remoteMatch.meetingWeekday
+            : localCenter.meetingWeekday ?? null,
+        meetingWeekOrdinal:
+          typeof remoteMatch.meetingWeekday === 'number'
+            ? remoteMatch.meetingWeekOrdinal ?? 'first'
+            : localCenter.meetingWeekOrdinal ?? 'first',
+      });
+      remappedCommittees.push(
+        ...localComms.map((comm) => ({
+          ...comm,
+          centerId: remoteMatch.id,
+        })),
+      );
+      recoverableMinutes.push(...localMins);
+      summary.push({
+        localCenterId: localCenter.id,
+        targetRemoteCenterId: remoteMatch.id,
+        name: localCenter.name,
+        committeesCount: localComms.length,
+        minutesCount: localMins.length,
+        isMissingCenter: false,
+      });
+    }
+  }
+
+  if (summary.length === 0) return null;
+
+  return {
+    centers: remappedCenters,
+    committees: remappedCommittees,
+    minutes: recoverableMinutes,
+    summary,
+    totalCommittees: remappedCommittees.length,
+    totalMinutes: recoverableMinutes.length,
   };
 }
 
