@@ -167,6 +167,12 @@ function isValidMinute(value: unknown): value is MonthlyMinute {
 
 function handleServerError(res: ServerResponse, err: unknown): void {
   const message = err instanceof Error ? err.message : 'UNKNOWN';
+  const lower = message.toLowerCase();
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+
   if (message === 'PAYLOAD_TOO_LARGE') {
     sendJson(res, 413, { error: 'حجم البيانات المرسلة يتجاوز الحد المسموح به' });
     return;
@@ -179,9 +185,63 @@ function handleServerError(res: ServerResponse, err: unknown): void {
     sendJson(res, 503, { error: 'قاعدة بيانات Turso غير مهيأة في متغيرات البيئة' });
     return;
   }
-  // Never log tokens or expose raw database errors to clients
-  console.error('[Turso API Error]:', message);
-  sendJson(res, 500, { error: 'تعذر إتمام العملية مع قاعدة البيانات' });
+
+  // Never log tokens or expose raw database errors/URLs to clients
+  console.error('[Turso API Error]:', code || 'ERR', message);
+
+  if (
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('jwt') ||
+    lower.includes('auth') ||
+    code === 'SERVER_ERROR' && lower.includes('token')
+  ) {
+    sendJson(res, 500, {
+      code: 'TURSO_AUTH_ERROR',
+      error:
+        'فشل التحقق من رمز قاعدة البيانات (TURSO_AUTH_TOKEN) — يرجى تجديده وتحديثه في إعدادات Vercel',
+    });
+    return;
+  }
+
+  if (
+    lower.includes('402') ||
+    lower.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('archived') ||
+    lower.includes('suspended') ||
+    lower.includes('blocked') ||
+    lower.includes('404')
+  ) {
+    sendJson(res, 500, {
+      code: 'TURSO_UNAVAILABLE',
+      error:
+        'قاعدة بيانات Turso غير متاحة حالياً أو تم تجاوز حد الاستخدام الشهري — يرجى مراجعة لوحة تحكم Turso',
+    });
+    return;
+  }
+
+  if (
+    lower.includes('fetch failed') ||
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('etimedout') ||
+    lower.includes('url_')
+  ) {
+    sendJson(res, 500, {
+      code: 'TURSO_NETWORK_ERROR',
+      error:
+        'تعذر الاتصال بخادم قاعدة بيانات Turso — يرجى التحقق من رابط TURSO_DATABASE_URL في إعدادات Vercel',
+    });
+    return;
+  }
+
+  sendJson(res, 500, {
+    code: 'TURSO_QUERY_ERROR',
+    error: 'تعذر إتمام العملية مع قاعدة البيانات',
+  });
 }
 
 export async function handleCenters(

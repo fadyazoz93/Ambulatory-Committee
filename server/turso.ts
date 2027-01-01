@@ -11,18 +11,31 @@ import type {
 const DEFAULT_CENTER_ID = 'center_main';
 
 /**
- * Schema version stored in SQLite's header (`PRAGMA user_version`, 0 row reads).
- * Bumping this version runs idempotent table/column/index/trigger migrations + ANALYZE once.
+ * Schema version stored in standard table `_schema_meta` (1 PK row read on cold start,
+ * 0 reads once cached in warm serverless memory — avoids PRAGMA user_version restrictions on Turso Cloud).
  */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 let cachedClient: Client | null = null;
 let cachedClientKey = '';
 let schemaReadyPromise: Promise<void> | null = null;
 
+function stripWrappingQuotes(raw: string | undefined): string {
+  if (!raw) return '';
+  let clean = raw.trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"')) ||
+    (clean.startsWith("'") && clean.endsWith("'"))
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  return clean;
+}
+
 function getTursoEnv(): { url: string; authToken?: string } | null {
-  const url = process.env.TURSO_DATABASE_URL?.trim() ?? '';
-  const authToken = process.env.TURSO_AUTH_TOKEN?.trim() || undefined;
+  const url = stripWrappingQuotes(process.env.TURSO_DATABASE_URL);
+  const rawToken = stripWrappingQuotes(process.env.TURSO_AUTH_TOKEN);
+  const authToken = rawToken ? rawToken.replace(/\s+/g, '') : undefined;
   if (!url) return null;
   if (
     !url.startsWith('libsql://') &&
@@ -61,6 +74,10 @@ export function getTursoClient(): Client {
 }
 
 const BASE_SCHEMA_STATEMENTS: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS _schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS centers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -226,13 +243,41 @@ const RECONCILE_CENTER_COUNTERS_SQL = `UPDATE centers
     committees_count = (SELECT COUNT(*) FROM committees c WHERE c.center_id = centers.id),
     minutes_count = (SELECT COUNT(*) FROM monthly_minutes m WHERE m.center_id = centers.id)`;
 
-function hasColumn(
-  tableInfoRows: ReadonlyArray<unknown>,
+async function ensureColumnExists(
+  client: Client,
+  tableName: 'centers' | 'committees' | 'monthly_minutes',
   columnName: string,
-): boolean {
-  return tableInfoRows.some(
-    (row) => String((row as Record<string, unknown>).name) === columnName,
-  );
+  columnDefinition: string,
+  existingColumns: Set<string> | null,
+): Promise<void> {
+  if (existingColumns && existingColumns.has(columnName)) {
+    return;
+  }
+  try {
+    await client.execute(
+      `ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (msg.includes('duplicate column name')) {
+      return;
+    }
+    throw err;
+  }
+}
+
+async function readTableColumns(
+  client: Client,
+  tableName: 'centers' | 'committees' | 'monthly_minutes',
+): Promise<Set<string> | null> {
+  try {
+    const info = await client.execute(`PRAGMA table_info(${tableName})`);
+    return new Set(
+      info.rows.map((row) => String((row as unknown as Record<string, unknown>).name)),
+    );
+  } catch {
+    return null;
+  }
 }
 
 export async function ensureTursoSchema(): Promise<void> {
@@ -243,65 +288,71 @@ export async function ensureTursoSchema(): Promise<void> {
   const client = getTursoClient();
   schemaReadyPromise = (async () => {
     try {
-      // Fast-path: PRAGMA user_version reads 4 bytes from the DB header (0 row reads)
-      // so serverless cold starts skip all DDL / sqlite_schema scans once migrated.
-      const versionRes = await client.execute(`PRAGMA user_version`);
-      const firstRow = versionRes.rows[0] as unknown as Record<string, unknown> | undefined;
-      const rawVersion = firstRow
-        ? (firstRow.user_version ?? Object.values(firstRow)[0] ?? 0)
-        : 0;
-      const currentVersion = Number(rawVersion) || 0;
-      if (currentVersion >= SCHEMA_VERSION) {
-        return;
+      // Fast-path: 1 PK row read on standard `_schema_meta` table (no PRAGMA needed on warm/migrated DBs)
+      try {
+        const metaRes = await client.execute({
+          sql: `SELECT value FROM _schema_meta WHERE key = 'schema_version'`,
+          args: [],
+        });
+        const firstRow = metaRes.rows[0] as unknown as Record<string, unknown> | undefined;
+        const currentVersion = Number(firstRow?.value ?? 0) || 0;
+        if (currentVersion >= SCHEMA_VERSION) {
+          return;
+        }
+      } catch {
+        // `_schema_meta` does not exist yet — proceed with idempotent migration below
       }
 
-      await client.batch(BASE_SCHEMA_STATEMENTS, 'write');
+      // 1. Ensure base tables exist
+      for (const stmt of BASE_SCHEMA_STATEMENTS) {
+        await client.execute(stmt);
+      }
 
-      // Safe column migrations for existing databases
-      const [centerTableInfo, commTableInfo, minTableInfo] = await client.batch(
-        [
-          `PRAGMA table_info(centers)`,
-          `PRAGMA table_info(committees)`,
-          `PRAGMA table_info(monthly_minutes)`,
-        ],
-        'read',
+      // 2. Safe column migrations for legacy databases (never mixes PRAGMA inside batch transactions)
+      const [centerCols, commCols, minCols] = await Promise.all([
+        readTableColumns(client, 'centers'),
+        readTableColumns(client, 'committees'),
+        readTableColumns(client, 'monthly_minutes'),
+      ]);
+
+      await ensureColumnExists(client, 'centers', 'meeting_weekday', 'INTEGER', centerCols);
+      await ensureColumnExists(
+        client,
+        'centers',
+        'meeting_week_ordinal',
+        `TEXT NOT NULL DEFAULT 'first'`,
+        centerCols,
+      );
+      await ensureColumnExists(
+        client,
+        'centers',
+        'committees_count',
+        'INTEGER NOT NULL DEFAULT 0',
+        centerCols,
+      );
+      await ensureColumnExists(
+        client,
+        'centers',
+        'minutes_count',
+        'INTEGER NOT NULL DEFAULT 0',
+        centerCols,
+      );
+      await ensureColumnExists(
+        client,
+        'committees',
+        'center_id',
+        `TEXT NOT NULL DEFAULT 'center_main'`,
+        commCols,
+      );
+      await ensureColumnExists(
+        client,
+        'monthly_minutes',
+        'center_id',
+        `TEXT NOT NULL DEFAULT 'center_main'`,
+        minCols,
       );
 
-      const alterStatements: InStatement[] = [];
-      if (!hasColumn(centerTableInfo.rows, 'meeting_weekday')) {
-        alterStatements.push(`ALTER TABLE centers ADD COLUMN meeting_weekday INTEGER`);
-      }
-      if (!hasColumn(centerTableInfo.rows, 'meeting_week_ordinal')) {
-        alterStatements.push(
-          `ALTER TABLE centers ADD COLUMN meeting_week_ordinal TEXT NOT NULL DEFAULT 'first'`,
-        );
-      }
-      if (!hasColumn(centerTableInfo.rows, 'committees_count')) {
-        alterStatements.push(
-          `ALTER TABLE centers ADD COLUMN committees_count INTEGER NOT NULL DEFAULT 0`,
-        );
-      }
-      if (!hasColumn(centerTableInfo.rows, 'minutes_count')) {
-        alterStatements.push(
-          `ALTER TABLE centers ADD COLUMN minutes_count INTEGER NOT NULL DEFAULT 0`,
-        );
-      }
-      if (!hasColumn(commTableInfo.rows, 'center_id')) {
-        alterStatements.push(
-          `ALTER TABLE committees ADD COLUMN center_id TEXT NOT NULL DEFAULT 'center_main'`,
-        );
-      }
-      if (!hasColumn(minTableInfo.rows, 'center_id')) {
-        alterStatements.push(
-          `ALTER TABLE monthly_minutes ADD COLUMN center_id TEXT NOT NULL DEFAULT 'center_main'`,
-        );
-      }
-
-      if (alterStatements.length > 0) {
-        await client.batch(alterStatements, 'write');
-      }
-
-      // If legacy committees exist without any center rows, register default center automatically
+      // 3. If legacy committees exist without any center rows, register default center automatically
       const [existingCenter, existingCommittee] = await client.batch(
         [
           `SELECT id FROM centers LIMIT 1`,
@@ -335,11 +386,24 @@ export async function ensureTursoSchema(): Promise<void> {
         );
       }
 
-      // Backfill monthly_minutes.center_id from committees, apply tuned covering indexes,
-      // reconcile exact center counters, install O(1) counter triggers, and run ANALYZE.
+      // 4. Deduplicate any legacy duplicate (committee_id, month_key) rows before creating the unique index
+      await client.execute(
+        `DELETE FROM monthly_minutes
+         WHERE EXISTS (
+           SELECT 1
+           FROM monthly_minutes m2
+           WHERE m2.committee_id = monthly_minutes.committee_id
+             AND m2.month_key = monthly_minutes.month_key
+             AND (
+               m2.updated_at > monthly_minutes.updated_at
+               OR (m2.updated_at = monthly_minutes.updated_at AND m2.rowid > monthly_minutes.rowid)
+             )
+         )`,
+      );
+
+      // 5. Backfill monthly_minutes.center_id and reconcile center counters
       await client.batch(
         [
-          ...INDEX_MIGRATION_STATEMENTS,
           {
             sql: `UPDATE monthly_minutes
                   SET center_id = COALESCE(
@@ -355,12 +419,33 @@ export async function ensureTursoSchema(): Promise<void> {
             args: [DEFAULT_CENTER_ID, DEFAULT_CENTER_ID],
           },
           RECONCILE_CENTER_COUNTERS_SQL,
-          ...TRIGGER_MIGRATION_STATEMENTS,
-          `ANALYZE`,
-          `PRAGMA user_version = ${SCHEMA_VERSION}`,
         ],
         'write',
       );
+
+      // 6. Execute index DDL individually (outside write transactions to avoid Hrana/Turso DDL batch quirks)
+      for (const stmt of INDEX_MIGRATION_STATEMENTS) {
+        await client.execute(stmt);
+      }
+
+      // 7. Install O(1) counter triggers individually
+      for (const stmt of TRIGGER_MIGRATION_STATEMENTS) {
+        await client.execute(stmt);
+      }
+
+      // 8. Run ANALYZE best-effort standalone (never fail bootstrap if restricted)
+      try {
+        await client.execute(`ANALYZE`);
+      } catch {
+        // Optional planner statistics update; safe to skip if restricted
+      }
+
+      // 9. Persist schema version in standard table
+      await client.execute({
+        sql: `INSERT INTO _schema_meta (key, value) VALUES ('schema_version', ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        args: [String(SCHEMA_VERSION)],
+      });
     } catch (err) {
       schemaReadyPromise = null;
       throw err;
@@ -1212,8 +1297,12 @@ export async function restoreFullBackupToTurso(
 
   if (statements.length > 0) {
     statements.push(RECONCILE_CENTER_COUNTERS_SQL);
-    statements.push(`ANALYZE`);
     await client.batch(statements, 'write');
+    try {
+      await client.execute(`ANALYZE`);
+    } catch {
+      // Optional planner statistics refresh
+    }
   }
 
   return { applied: true };

@@ -371,8 +371,15 @@ export default function App() {
         setData({ centers: remoteCenters, committees: [], minutes: [] });
         setSummariesByCommittee({});
         setTursoCenterStats(statsMap);
-      } catch {
-        // Keep localStorage fallback seamlessly if API is unavailable
+      } catch (err) {
+        if (cancelled) return;
+        const msg =
+          err instanceof Error && err.message && /[\u0600-\u06FF]/.test(err.message)
+            ? err.message
+            : null;
+        if (msg) {
+          showToast(msg);
+        }
       }
     };
 
@@ -673,9 +680,13 @@ export default function App() {
       if (!silent) {
         showToast('تم تحديث البيانات من قاعدة البيانات بنجاح');
       }
-    } catch {
+    } catch (err) {
       if (!silent) {
-        showToast('تعذر تحديث البيانات من قاعدة البيانات');
+        const msg =
+          err instanceof Error && err.message && /[\u0600-\u06FF]/.test(err.message)
+            ? err.message
+            : 'تعذر تحديث البيانات من قاعدة البيانات';
+        showToast(msg);
       }
     } finally {
       isRefreshingRef.current = false;
